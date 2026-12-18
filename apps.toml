@@ -1,0 +1,17 @@
+# Na ďalšiu aplikáciu stačí nový blok [[app]]. Pozri README.
+[[app]]
+id = "100mscript"
+name = "100mscript"
+description = "Merania LTE a 5G"
+repo = "ggxc3/100mscript"
+key = "2beed3c6d42ad786e16e50d3cc98f980c7413e1f192df933c786b2a3efe5bff6"
+windows = { asset = "100mscript_{version}_windows_x64.zip", bin = "100mscript.exe" }
+
+[[app]]
+id = "xmltocsv"
+name = "XML → CSV"
+description = "Prevod meraní PROMAX"
+repo = "ggxc3/xmltocsv"
+key = "5dca0c9494bb0a9a1c634a73009bbc3adb2f29d7dcd84ffa21f2531641ed34b6"
+windows = { asset = "XmlToCsv_{version}.exe", bin = "xmltocsv.exe" }
+macos = { asset = "XmlToCsv_{version}_macos_arm64.zip", bin = "XmlToCsv.app/Contents/MacOS/xmltocsv" }

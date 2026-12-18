@@ -1,0 +1,58 @@
+# Collector
+
+Desktopová plocha pre Windows x64 a Mac s Apple Silicon. V Ruste 1.100.1 s GPUI 0.3 a GPUI Kit 1.0.
+
+- **Kliknutie na ikonu** otvorí lokálnu aplikáciu aj bez internetu. Zelená šípka pri ikone aktualizuje iba danú aplikáciu. Oblak stiahne chýbajúcu aplikáciu.
+- **Aktualizácie** zobrazia verzie, veľkosť a prípadnú chybu. Kontrola prebehne pri štarte, každé tri hodiny alebo cez F5. Samotné balíky sa sťahujú až po kliknutí.
+- **Plus** pridá miestny odkaz alebo importuje katalóg vo formáte TOML. Odstránenie odkazu ponechá súbory na disku.
+- **Esc** sa vráti na plochu. Klávesom Tab vyberieš ovládací prvok a Enter ho aktivuje.
+
+## Pridanie aplikácie
+
+Pre lokálne použitie vyber cez **+ → Z počítača** aplikáciu `.app`, program `.exe` alebo spustiteľný súbor pre Mac. Pre verejné vydania na GitHube pridaj do [apps.toml](apps.toml) jeden blok alebo rovnaký súbor importuj cez **+ → Z katalógu**.
+
+```toml
+[[app]]
+id = "merac"
+name = "Merač"
+repo = "vlastnik/merac"
+description = "Spracovanie meraní"
+```
+
+Takýto nástroj môže byť samostatná aplikácia v Ruste. Nevyžaduje špeciálne knižnice ani spoločnú verziu GPUI. Stabilné vydanie s tagom `v1.2.3` štandardne obsahuje `merac_1.2.3.exe` a/alebo `merac_1.2.3_macos_arm64.zip` s cestou `merac.app/Contents/MacOS/merac`. Pre vlastné názvy alebo filtre v ZIP doplň príslušné riadky pod daný záznam.
+
+```toml
+windows = { asset = "Merac_{version}_windows_x64.zip", bin = "Merac.exe" }
+macos = { asset = "Merac_{version}_macos_arm64.zip", bin = "Merac.app/Contents/MacOS/merac" }
+```
+
+ID používaj trvalé a malými písmenami bez medzier. Zmeny v spoločnom katalógu na vetve `main` sa načítajú pri ďalšej kontrole s prístupom k repozitáru. Nové ID pribudnú aj do existujúcej inštalácie. Zabudované definície a lokálne importy majú prednosť pred stiahnutými. Importuj iba dôveryhodné katalógy.
+
+## Aktualizácie a súkromie
+
+100mscript a XML → CSV používajú vlastné verejné GitHub Releases. Súkromný repozitár Collectora slúži pre jeho vlastné vydania a spoločný katalóg. Používa sa prihlásený GitHub CLI v bežnom umiestnení alebo samostatná premenná prostredia `COLLECTOR_GITHUB_TOKEN` s prístupom **Contents / Read** len k tomuto repozitáru. Prístupové údaje do aplikácie nevkladaj. Bez tohto oprávnenia ostávajú dostupné lokálne aplikácie, import aj verejné aktualizácie.
+
+Každý nový balík musí obsahovať SHA-256 v [metadátach GitHubu](https://docs.github.com/en/rest/releases/assets). Všetky tri vlastné aplikácie vyžadujú aj podpis Ed25519. Výnimkou sú presne určené odtlačky troch balíkov vydaných pred zavedením podpisov. Pri pridanej aplikácii bez `key` je zdrojom dôvery GitHub a kontroluje sa iba SHA-256. Pre novú aplikáciu odporúčam zapnúť aj podpisovanie.
+
+1. Jednorazovo spusti `python3 scripts/setup-signing.py vlastnik/merac` s OpenSSL 3+ a GitHub CLI. Skript uloží súkromný kľúč iba do Actions secret `COLLECTOR_SIGNING_KEY` daného repozitára. Existujúci kľúč neprepíše.
+2. Verejný kľúč z výstupu zapíš do `key` daného záznamu. Kľúče pre vstavané aplikácie už sú nastavené.
+3. Vydanie podpíš na Linuxe podľa [workflow](.github/workflows/release.yml) skriptom [sign.sh](scripts/sign.sh). Ku každému balíku prilož `.sig` s podpisom výstupu `shasum -a 256` pre samotný názov balíka.
+
+Každá verzia sa rozbalí do vlastného priečinka. Až po kontrole balíka a spustiteľného súboru Collector atomicky zmení aktívnu verziu. Rozbehnutá aplikácia môže dokončiť prácu. Tlačidlom so zakrivenou šípkou sa dá vrátiť predchádzajúca verzia. Pri aktualizácii Collectora spustí jeho pôvodná ikona novú verziu po zatvorení a opätovnom otvorení. Prepínač `--original` preskočí spustenie aktualizovanej verzie.
+
+## Vývoj a vydanie
+
+```sh
+rustup update stable
+cargo run --locked
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked github_download -- --ignored
+```
+
+Vyžaduje sa Xcode s Metal na Macu alebo Visual Studio Build Tools a Windows SDK vo Windows. Na Macu vytvorí `cargo run --features preview -- --preview` náhľady s ukážkovými verziami v `target/`. Priečinok pre stav a balíky možno pre testy presmerovať cez `COLLECTOR_HOME`. Inak je v `sk.ggxc3.collector` v Application Support alebo LocalAppData.
+
+Vo Windows zostav `cargo build --release --locked`. Na Macu spusti `bash scripts/package-macos.sh` pre `target/release/Collector.app` a ZIP v `target/dist`. Voliteľne odovzdaj skriptu ako argumenty už zostavené balíky `100mscript.app` a `XmlToCsv.app` na prvé spustenie bez internetu. Pre vývoj možno cestu k priečinku Tools nastaviť v `COLLECTOR_TOOLS`.
+
+GitHub Actions → **Release (semver)** na vetve main otestuje obe platformy, zvýši verziu, podpíše výsledky a vytvorí súkromné vydanie. Podpis aktualizácií je samostatný. Balík pre Mac má lokálny podpis bez notarizácie a EXE nemá podpis Authenticode.
