@@ -1,6 +1,6 @@
 ## Stiahnuť Collector v@VERSION@
 
-Súčasťou balíkov sú **100mscript v@MEASURE@** a **XML → CSV v@XML@**. Po stiahnutí sa dajú používať aj bez internetu.
+Súčasťou balíkov sú **100mscript v@MEASURE@** a **XML → CSV v@XML@**. Po stiahnutí sa dajú používať aj bez internetu. Účet GitHub nepotrebuješ.
 
 | Zariadenie | Stiahnutie | Prvé spustenie |
 |---|---|---|
@@ -10,7 +10,11 @@ Súčasťou balíkov sú **100mscript v@MEASURE@** a **XML → CSV v@XML@**. Po 
 
 **Vo Windows stačí jedna z dvoch možností.** Inštalátor uloží program, pribalené nástroje aj neskoršie aktualizácie pod `%LOCALAPPDATA%\sk.ggxc3.collector`. Po inštalácii môžeš súbor `Collector-Setup.exe` odstrániť.
 
-**Ak už máš Collector**, použi tlačidlo vľavo dole a po stiahnutí potvrď reštart. Zelená šípka pri ikone aktualizuje iba zvolenú aplikáciu. Na aktualizáciu súkromného Collectora potrebuješ prístup k repozitáru cez prihlásený GitHub CLI alebo vlastný token na čítanie.
+**Ak ti Collector 0.1.0 alebo 0.1.1 hlási, že vyžaduje prihlásenie**, zatvor Collector aj oba nástroje. Raz spusti nový inštalátor bez odinštalovania pôvodnej verzie. Pri prenosnej verzii rozbaľ celý nový ZIP do nového priečinka a spúšťaj Collector z neho. Na Macu nahraď `Collector.app`.
+
+**Od verzie 0.1.2** sa aktualizácie kontrolujú bez prihlásenia. Collector aktualizuješ tlačidlom vľavo dole a po stiahnutí potvrdíš reštart. Zelená šípka pri ikone aktualizuje iba vybranú aplikáciu.
+
+Na kompaktnejšej ploche sú menšie ikony s verziou vedľa názvu. Pod nimi vidíš, koľko času uplynulo od pribalenia alebo aktualizácie aplikácie. Presný dátum a čas zobrazíš prejdením myšou nad ikonu.
 
 Samostatné súbory `Collector_@VERSION@.exe` a `Collector_@VERSION@_macos_arm64.zip` slúžia na aktualizáciu. Súbory `.sig` obsahujú podpisy Ed25519. Windows balíky nemajú podpis Authenticode a Mac aplikácia nemá notarizáciu Apple.
 

@@ -7,7 +7,13 @@ use gpui_kit::{
 };
 
 const MINT: u32 = 0x94f8dc;
-const MUTED: u32 = 0xb5c9d7;
+const MUTED: u32 = 0xb9cddd;
+const TILE_WIDTH: f32 = 144.;
+const TILE_HEIGHT: f32 = 132.;
+const GRID_GAP: f32 = 4.;
+const GRID_PADDING: f32 = 16.;
+const APP_ICON: f32 = 64.;
+const BADGE: f32 = 28.;
 
 fn icon(name: &str, side: f32) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::default()
@@ -40,12 +46,12 @@ fn button(
         .flex_none()
         .justify_center()
         .gap_2()
-        .rounded(px(11.))
+        .rounded(px(9.))
         .border_1()
         .border_color(transparent_black())
         .hover(|d| match op {
             Op::Download(_) | Op::Restart => d.bg(white()),
-            Op::Open(_) => d.bg(rgba(0xffffff12)).border_color(rgba(0xffffff30)),
+            Op::Open(_) => d.bg(rgba(0xa6e2ff1e)).border_color(rgba(0xddf5ff42)),
             _ => d.bg(rgba(0xffffff1c)),
         })
         .active(|d| {
@@ -81,7 +87,7 @@ fn app_icon(id: &str, name: &str, side: f32) -> AnyElement {
                 .iter()
                 .fold(0usize, |sum, &v| sum + v as usize)
                 % colors.len();
-            return h_flex()
+            let initials = h_flex()
                 .justify_center()
                 .size(px(side * 0.88))
                 .rounded(px(side * 0.22))
@@ -90,7 +96,11 @@ fn app_icon(id: &str, name: &str, side: f32) -> AnyElement {
                 .border_color(rgba(0xffffff44))
                 .text_size(px(side * 0.38))
                 .font_semibold()
-                .child(name.chars().take(2).collect::<String>().to_uppercase())
+                .child(name.chars().take(2).collect::<String>().to_uppercase());
+            return h_flex()
+                .size(px(side))
+                .justify_center()
+                .child(initials)
                 .into_any_element();
         }
     };
@@ -98,6 +108,10 @@ fn app_icon(id: &str, name: &str, side: f32) -> AnyElement {
         .size(px(side))
         .object_fit(ObjectFit::Contain)
         .into_any_element()
+}
+
+fn package_size(offer: &crate::github::Offer) -> String {
+    format!("{:.1} MB", offer.size_mb()).replace('.', ",")
 }
 
 fn download_label(item: &Item) -> String {
@@ -110,10 +124,10 @@ fn download_label(item: &Item) -> String {
         "Nainštalovať"
     };
     format!(
-        "{verb} {} · {} ({:.1} MB)",
+        "{verb} {} · {} ({})",
         item.spec.name,
         offer.version,
-        offer.size_mb()
+        package_size(offer)
     )
 }
 
@@ -121,7 +135,7 @@ fn notification(n: usize, item: &Item, cx: &Context<Dashboard>) -> AnyElement {
     let update = item.installed.is_some();
     let fill = if update { MINT } else { 0xe0f3ff };
     let mut badge = button(("badge", n), download_label(item), Op::Download(n), cx)
-        .size(px(32.))
+        .size(px(BADGE))
         .rounded_full()
         .bg(rgb(fill))
         .text_color(rgb(0x062335))
@@ -137,83 +151,290 @@ fn notification(n: usize, item: &Item, cx: &Context<Dashboard>) -> AnyElement {
             } else {
                 "cloud-download"
             },
-            17.,
+            15.,
         ))
     };
     div()
         .absolute()
-        .top(px(9.))
-        .right(px(33.))
+        .top(px(6.))
+        .right(px((TILE_WIDTH - APP_ICON - BADGE) / 2. + 4.))
         .child(badge)
         .into_any_element()
 }
 
-fn timestamp(item: &Item) -> Option<String> {
-    let seconds = item.installed.as_ref()?.updated_at?;
-    let time = jiff::Timestamp::from_second(seconds)
-        .ok()?
-        .to_zoned_datetime(jiff::tz::TimeZone::system());
-    Some(time.strftime("%d. %m. %Y · %H:%M").to_string())
+/// Slovak uses the instrumental case after "pred". Round down to a whole unit.
+fn elapsed_label(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let (value, one, many) = if seconds < MINUTE {
+        return "práve teraz".into();
+    } else if seconds < HOUR {
+        (seconds / MINUTE, "minútou", "minútami")
+    } else if seconds < DAY {
+        (seconds / HOUR, "hodinou", "hodinami")
+    } else {
+        (seconds / DAY, "dňom", "dňami")
+    };
+    if value == 1 {
+        format!("pred {one}")
+    } else {
+        format!("pred {value} {many}")
+    }
 }
 
-fn tile(index: usize, item: &Item, caption: &str, mut tip: String, cx: &Context<Dashboard>) -> Div {
-    let id = &item.spec.id;
-    let name = &item.spec.name;
-    let stamp = timestamp(item);
-    if let Some(time) = &stamp {
-        tip.push_str(&format!(" • {} {time}", item.date_label()));
+struct UpdateTime {
+    relative: String,
+    detail: String,
+}
+
+impl UpdateTime {
+    fn for_item(item: &Item, now: i64) -> Option<Self> {
+        let stamp = item.installed.as_ref()?.updated_at?;
+        let local = jiff::Timestamp::from_second(stamp)
+            .ok()?
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
+        Some(Self {
+            relative: elapsed_label(now.saturating_sub(stamp).max(0) as u64),
+            detail: format!(
+                "{} {}",
+                item.date_label(),
+                local.strftime("%d. %m. %Y · %H:%M")
+            ),
+        })
     }
+}
+
+fn tile(index: usize, item: &Item, now: i64, cx: &Context<Dashboard>) -> Div {
+    let name = &item.spec.name;
+    let time = UpdateTime::for_item(item, now);
+    let mut tip = if let Some(app) = &item.installed {
+        let mut text = format!("Spustiť {name} v{}", app.version);
+        if !item.spec.description.is_empty() {
+            text.push_str(&format!(" · {}", item.spec.description));
+        }
+        text
+    } else {
+        format!("{name} · Podrobnosti o inštalácii")
+    };
+    if let Some(time) = &time {
+        tip.push_str(&format!(" • {}", time.detail));
+    }
+    let show_clock = time.is_some() && !item.busy;
+    let caption = if item.busy {
+        "Sťahujem…".into()
+    } else if let Some(time) = time {
+        time.relative
+    } else if item.installed.is_some() {
+        "Otvoriť".into()
+    } else if item.checking {
+        "Kontrolujem…".into()
+    } else if item.available().is_some() {
+        "Nainštalovať".into()
+    } else if item.error.is_some() {
+        "Skúsiť znova".into()
+    } else {
+        "Nedostupné".into()
+    };
     let action = button(("tile", index), tip, Op::Open(index), cx)
         .flex_col()
         .justify_start()
-        .pt(px(14.))
+        .pt(px(12.))
         .gap_0()
         .size_full()
-        .rounded(px(20.))
+        .rounded(px(15.))
+        .child(app_icon(&item.spec.id, name, APP_ICON))
         .child(
             h_flex()
-                .size(px(92.))
-                .justify_center()
-                .child(app_icon(id, name, 90.)),
+                .mt(px(6.))
+                .gap_1p5()
+                .max_w(px(TILE_WIDTH - 10.))
+                .child(
+                    label(name.to_owned(), 14.)
+                        .font_semibold()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when_some(item.installed.as_ref(), |d, app| {
+                    d.child(
+                        label(format!("v{}", app.version), 10.5)
+                            .text_color(rgb(0xc8ddea))
+                            .px_1()
+                            .rounded(px(4.))
+                            .bg(rgba(0xccecff16))
+                            .max_w(px(53.))
+                            .truncate()
+                            .flex_none(),
+                    )
+                }),
         )
         .child(
-            label(name.to_owned(), 16.)
-                .mt_2()
-                .font_semibold()
-                .max_w(px(144.))
-                .truncate(),
-        )
-        .child(
-            label(caption.to_owned(), 12.)
+            h_flex()
                 .mt(px(3.))
+                .gap_1()
                 .text_color(rgb(0xd0e2ef))
-                .truncate()
-                .max_w(px(144.)),
-        )
-        .when_some(stamp, |d, time| {
-            d.child(
-                h_flex()
-                    .gap_1p5()
-                    .mt(px(4.))
-                    .text_color(rgb(0xd0e2ef))
-                    .child(icon("clock", 12.))
-                    .child(label(time, 12.)),
-            )
-        });
+                .when(show_clock, |d| d.child(icon("clock", 11.)))
+                .child(label(caption, 11.5).max_w(px(TILE_WIDTH - 23.)).truncate()),
+        );
     div()
         .relative()
         .flex_none()
-        .w(px(178.))
-        .h(px(194.))
+        .w(px(TILE_WIDTH))
+        .h(px(TILE_HEIGHT))
         .child(action)
+        .when(item.available().is_some() || item.busy, |d| {
+            d.child(notification(index, item, cx))
+        })
+}
+
+fn update_row(n: usize, item: &Item, now: i64, compact: bool, cx: &Context<Dashboard>) -> Div {
+    let time = UpdateTime::for_item(item, now);
+    let offer = item.available();
+    let title = h_flex()
+        .gap_2()
+        .min_w_0()
+        .child(
+            label(item.spec.name.clone(), 15.)
+                .min_w_0()
+                .font_semibold()
+                .truncate(),
+        )
+        .when_some(item.installed.as_ref(), |d, app| {
+            d.child(
+                label(format!("v{}", app.version), 12.)
+                    .text_color(rgb(MUTED))
+                    .flex_none(),
+            )
+        })
+        .when_some(offer, |d, update| {
+            d.when(item.installed.is_some(), |d| {
+                d.child(label("→", 12.).text_color(rgb(MUTED)))
+            })
+            .child(
+                label(format!("v{}", update.version), 12.)
+                    .text_color(rgb(MINT))
+                    .font_medium()
+                    .flex_none(),
+            )
+        });
+    let note = if item.busy {
+        Some("Sťahujem a overujem balík…".to_string())
+    } else if item.checking {
+        Some("Kontrolujem verziu…".to_string())
+    } else if let Some(error) = &item.error {
+        Some(error.clone())
+    } else if item.installed.is_none() && offer.is_none() {
+        Some("Pre tento systém zatiaľ nie je vydaný balík.".to_string())
+    } else {
+        None
+    };
+    let mut description = time
+        .as_ref()
+        .map(|t| format!("{} {}", item.date_label(), t.relative))
+        .unwrap_or_default();
+    if let Some(offer) = offer {
+        if description.is_empty() {
+            description.push_str("Na stiahnutie");
+        }
+        description.push_str(&format!("  ·  {}", package_size(offer)));
+    } else if description.is_empty() && item.installed.is_some() {
+        description.push_str("Nainštalované");
+    }
+    let mut row = h_flex()
+        .w_full()
+        .flex_none()
+        .gap_3()
+        .py(px(if compact { 10. } else { 14. }))
+        .border_t_1()
+        .border_color(rgba(0xffffff1b))
+        .child(
+            h_flex()
+                .size(px(44.))
+                .flex_none()
+                .justify_center()
+                .child(app_icon(&item.spec.id, &item.spec.name, 44.)),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .child(title)
+                .when(!description.is_empty(), |d| {
+                    d.child(
+                        label(description, 12.)
+                            .text_color(rgb(MUTED))
+                            .id(("age", n))
+                            .when_some(time, |d, t| {
+                                d.tooltip(move |window, cx| {
+                                    Tooltip::new(t.detail.clone()).build(window, cx)
+                                })
+                            }),
+                    )
+                })
+                .when_some(note, |d, text| {
+                    d.child(label(text, 12.).text_color(rgb(if item.error.is_some() {
+                        0xffc899
+                    } else {
+                        MUTED
+                    })))
+                }),
+        );
+    if item.busy {
+        row = row.child(Spinner::new().color(rgb(MINT).into()));
+    } else {
+        if let Some(prior) = item.installed.as_ref().and_then(|i| i.previous.as_ref()) {
+            row = row.child(
+                button(
+                    ("rollback", n),
+                    format!("Vrátiť verziu {prior}"),
+                    Op::Rollback(n),
+                    cx,
+                )
+                .size(px(36.))
+                .child(icon("rotate-ccw", 17.)),
+            );
+        }
+        if item.available().is_some() {
+            row = row.child(
+                button(("download", n), download_label(item), Op::Download(n), cx)
+                    .h(px(32.))
+                    .px_3()
+                    .bg(rgb(MINT))
+                    .text_color(rgb(0x0c2b36))
+                    .child(icon("arrow-down-to-line", 16.))
+                    .child(
+                        label(
+                            if item.installed.is_some() {
+                                "Aktualizovať"
+                            } else {
+                                "Nainštalovať"
+                            },
+                            13.,
+                        )
+                        .font_semibold(),
+                    ),
+            );
+        } else if item.installed.is_some() {
+            row = row.child(
+                button(("start", n), "Otvoriť aplikáciu", Op::Open(n), cx)
+                    .h(px(32.))
+                    .px_3()
+                    .border_color(rgba(0xffffff2a))
+                    .bg(rgba(0xffffff08))
+                    .child(label("Otvoriť", 13.)),
+            );
+        }
+    }
+    row
 }
 
 impl Dashboard {
     fn header(&self, cx: &Context<Self>) -> Div {
         let count = self.count();
         let mut tabs = h_flex()
-            .rounded(px(14.))
-            .p_1()
+            .rounded(px(12.))
+            .p(px(3.))
             .gap_1()
             .bg(rgba(0x06162577))
             .border_1()
@@ -230,14 +451,19 @@ impl Dashboard {
             let active = self.page == page;
             tabs = tabs.child(
                 button(id, title, Op::Page(page), cx)
-                    .px_4()
-                    .h(px(34.))
+                    .px_3()
+                    .gap_1p5()
+                    .h(px(31.))
                     .text_color(rgb(if active { 0xffffff } else { MUTED }))
                     .when(active, |d| {
-                        d.bg(rgba(0xffffff20)).border_color(rgba(0xffffff18))
+                        d.bg(rgba(0xbbfffb1b)).border_color(rgba(0xcdfff926))
                     })
-                    .child(icon(symbol, 16.))
-                    .child(label(title, 14.).font_medium())
+                    .child(
+                        div()
+                            .when(active, |d| d.text_color(rgb(MINT)))
+                            .child(icon(symbol, 15.)),
+                    )
+                    .child(label(title, 13.).font_medium())
                     .when(page == Page::Updates && count > 0, |d| {
                         d.child(
                             label(count.to_string(), 12.)
@@ -252,55 +478,30 @@ impl Dashboard {
         }
         h_flex()
             .flex_none()
-            .px(px(27.))
-            .h(px(88.))
+            .px(px(22.))
+            .h(px(72.))
             .gap_3()
             .child(
                 h_flex()
                     .flex_1()
-                    .gap_2p5()
-                    .child(app_icon("collector", "Collector", 39.))
-                    .child(label("Collector", 22.).font_semibold()),
+                    .gap_2()
+                    .child(app_icon("collector", "Collector", 34.))
+                    .child(label("Collector", 19.).font_semibold()),
             )
             .child(tabs)
     }
 
     fn desktop(&self, cx: &Context<Self>) -> impl IntoElement {
+        let now = jiff::Timestamp::now().as_second();
         let mut grid = div()
             .flex()
             .flex_wrap()
-            .gap_2()
+            .gap(px(GRID_GAP))
             .w_full()
-            .p(px(20.))
-            .pt(px(14.));
+            .p(px(GRID_PADDING))
+            .pt(px(8.));
         for (n, item) in self.items.iter().enumerate().skip(1) {
-            let caption = if item.busy {
-                "Sťahujem…".into()
-            } else if let Some(app) = &item.installed {
-                format!("v{}", app.version)
-            } else if item.checking {
-                "Kontrolujem…".into()
-            } else if item.available().is_some() {
-                "Nainštalovať".into()
-            } else if item.error.is_some() {
-                "Skúsiť znova".into()
-            } else {
-                "Nedostupné".into()
-            };
-            let tip = if item.installed.is_some() {
-                if item.spec.description.is_empty() {
-                    format!("Spustiť {}", item.spec.name)
-                } else {
-                    format!("Spustiť {} · {}", item.spec.name, item.spec.description)
-                }
-            } else {
-                format!("{} · Podrobnosti o inštalácii", item.spec.name)
-            };
-            let mut app = tile(n, item, &caption, tip, cx);
-            if item.available().is_some() || item.busy {
-                app = app.child(notification(n, item, cx));
-            }
-            grid = grid.child(app);
+            grid = grid.child(tile(n, item, now, cx));
         }
         div()
             .id("desktop-scroll")
@@ -337,12 +538,7 @@ impl Dashboard {
                 MINT,
             )
         } else if let Some(t) = self.checked {
-            let ago = t.elapsed().as_secs() / 60;
-            let info = if ago == 0 {
-                "Kontrola prebehla práve teraz".into()
-            } else {
-                format!("Posledná kontrola pred {ago} min")
-            };
+            let info = format!("Skontrolované {}", elapsed_label(t.elapsed().as_secs()));
             ("circle-check", info, MINT)
         } else {
             ("check", "Plocha je pripravená".into(), MUTED)
@@ -382,7 +578,7 @@ impl Dashboard {
         let highlight = me.pending() || me.available().is_some();
         let mut footer = h_flex()
             .flex_none()
-            .h(px(61.))
+            .h(px(52.))
             .px_5()
             .gap_2()
             .bg(rgba(0x061624ce))
@@ -391,7 +587,7 @@ impl Dashboard {
             .child(
                 button("self-update", title, op, cx)
                     .px_3()
-                    .h(px(35.))
+                    .h(px(32.))
                     .border_color(rgba(0xffffff2b))
                     .bg(rgba(0xffffff0d))
                     .when(highlight, |d| d.bg(rgb(MINT)).text_color(rgb(0x062335)))
@@ -426,162 +622,83 @@ impl Dashboard {
                 Op::Page(Page::Updates),
                 cx,
             )
-            .h(px(33.))
+            .h(px(31.))
             .px_2()
             .text_color(rgb(MUTED))
             .child(div().text_color(rgb(color)).child(icon(symbol, 15.)))
-            .child(label(msg, 13.)),
+            .child(label(msg, 12.5)),
         )
     }
 
     fn panel(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
-        let mut contents = v_flex().w_full().gap_1();
+        let now = jiff::Timestamp::now().as_second();
+        let mut contents = v_flex().w_full();
         for (n, item) in self.items.iter().enumerate().skip(1) {
-            let mut row = h_flex()
-                .w_full()
-                .gap_4()
-                .py(px(if compact { 6. } else { 16. }))
-                .border_t_1()
-                .border_color(rgba(0xffffff1b))
-                .child(
-                    h_flex()
-                        .size(px(54.))
-                        .flex_none()
-                        .justify_center()
-                        .child(app_icon(&item.spec.id, &item.spec.name, 54.)),
-                );
-            let status = if item.busy {
-                "Sťahujem a overujem balík…".into()
-            } else if item.checking {
-                "Kontrolujem verziu…".into()
-            } else if let Some(error) = &item.error {
-                error.clone()
-            } else if let Some(offer) = item.available() {
-                let from = item
-                    .installed
-                    .as_ref()
-                    .map(|a| format!("{}  →  ", a.version))
-                    .unwrap_or_default();
-                format!("{from}{}   ·   {:.1} MB", offer.version, offer.size_mb())
-            } else if let Some(app) = &item.installed {
-                if item.offer.is_some() {
-                    format!("{}  ·  Aktuálna verzia", app.version)
-                } else {
-                    format!("{}  ·  Bez novšieho balíka", app.version)
-                }
-            } else {
-                "Pre tento systém zatiaľ nie je vydaný balík.".into()
-            };
-            row = row.child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .gap_1()
-                    .child(
-                        label(item.spec.name.clone(), 16.)
-                            .font_semibold()
-                            .truncate(),
-                    )
-                    .child(label(status, 13.).text_color(rgb(if item.error.is_some() {
-                        0xffc899
-                    } else {
-                        MUTED
-                    })))
-                    .when_some(timestamp(item), |d, time| {
-                        d.child(
-                            label(format!("{} {time}", item.date_label()), 12.)
-                                .text_color(rgb(MUTED)),
-                        )
-                    }),
-            );
-            if item.busy {
-                row = row.child(Spinner::new().color(rgb(MINT).into()));
-            } else {
-                if let Some(prior) = item.installed.as_ref().and_then(|i| i.previous.as_ref()) {
-                    row = row.child(
-                        button(
-                            ("rollback", n),
-                            format!("Vrátiť verziu {prior}"),
-                            Op::Rollback(n),
-                            cx,
-                        )
-                        .size(px(36.))
-                        .child(icon("rotate-ccw", 17.)),
-                    );
-                }
-                if item.available().is_some() {
-                    row = row.child(
-                        button(("download", n), download_label(item), Op::Download(n), cx)
-                            .h(px(36.))
-                            .px_3()
-                            .bg(rgb(MINT))
-                            .text_color(rgb(0x0c2b36))
-                            .child(icon("arrow-down-to-line", 16.))
-                            .child(
-                                label(
-                                    if item.installed.is_some() {
-                                        "Aktualizovať"
-                                    } else {
-                                        "Nainštalovať"
-                                    },
-                                    14.,
-                                )
-                                .font_semibold(),
-                            ),
-                    );
-                } else if item.installed.is_some() {
-                    row = row.child(
-                        button(("start", n), "Otvoriť aplikáciu", Op::Open(n), cx)
-                            .h(px(36.))
-                            .px_3()
-                            .border_color(rgba(0xffffff36))
-                            .child(label("Otvoriť", 14.)),
-                    );
-                }
-            }
-            contents = contents.child(row);
+            contents = contents.child(update_row(n, item, now, compact, cx));
         }
-        v_flex()
+        let sheet = v_flex()
             .min_h_0()
-            .flex_1()
-            .mx(px(28.))
-            .mb(px(24.))
-            .p(px(if compact { 14. } else { 24. }))
-            .rounded(px(20.))
+            .w_full()
+            .max_w(px(710.))
+            .max_h_full()
+            .px(px(if compact { 14. } else { 20. }))
+            .pt(px(12.))
+            .pb(px(6.))
+            .rounded(px(17.))
             .border_1()
-            .border_color(rgba(0xffffff2b))
-            .bg(rgba(0x0b2031f5))
+            .border_color(rgba(0xc6f3ff32))
+            .shadow_lg()
+            .bg(rgba(0x0b2031ed))
             .child(
                 h_flex()
                     .flex_none()
-                    .mb(px(if compact { 8. } else { 16. }))
-                    .gap_3()
-                    .child(label("Aktualizácie", 22.).font_semibold().flex_1())
+                    .mb(px(12.))
+                    .gap_2()
+                    .child(label("Aktualizácie", 17.).font_semibold().flex_1())
                     .child(
                         button("refresh", "Skontrolovať aktualizácie", Op::Check, cx)
-                            .h(px(34.))
-                            .px_3()
-                            .child(icon("refresh-cw", 15.))
+                            .h(px(31.))
+                            .px_2()
+                            .when(self.checking(), |d| d.child(Spinner::new().small()))
+                            .when(!self.checking(), |d| d.child(icon("refresh-cw", 14.)))
                             .child(label("Skontrolovať", 13.)),
                     )
                     .child(
                         button("back", "Späť na plochu", Op::Page(Page::Desktop), cx)
-                            .size(px(34.))
-                            .child(icon("x", 20.)),
+                            .size(px(30.))
+                            .child(icon("x", 17.)),
                     ),
             )
             .child(
                 div()
                     .id("update-list")
-                    .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .child(contents),
-            )
+            );
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .mx(px(22.))
+            .mb(px(16.))
+            .child(sheet)
     }
 }
 
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let apps = self.items.len().saturating_sub(1);
+        let row_width = 2. * GRID_PADDING + apps as f32 * (TILE_WIDTH + GRID_GAP) - GRID_GAP;
+        // Keep labels readable when a second row reaches the light horizon.
+        let shade = if self.page == Page::Desktop && px(row_width) > viewport.width {
+            Some(0x021528a6)
+        } else if viewport.height < px(600.) || apps > 2 {
+            Some(0x02152852)
+        } else {
+            None
+        };
         let mut root = v_flex()
             .id("collector")
             .track_focus(&self.focus)
@@ -605,15 +722,14 @@ impl Render for Dashboard {
                     .size_full()
                     .object_fit(ObjectFit::Cover),
             )
-            .when(
-                window.viewport_size().height < px(600.) || self.items.len() > 3,
-                |d| d.child(div().absolute().size_full().bg(rgba(0x02152852))),
-            )
+            .when_some(shade, |d, tint| {
+                d.child(div().absolute().size_full().bg(rgba(tint)))
+            })
             .child(self.header(cx));
         if self.page == Page::Desktop {
             root = root.child(self.desktop(cx));
         } else {
-            root = root.child(self.panel(window.viewport_size().height < px(560.), cx));
+            root = root.child(self.panel(viewport.height < px(560.), cx));
         }
         if let Some((text, failed)) = &self.notice {
             root = root.child(
@@ -636,5 +752,56 @@ impl Render for Dashboard {
             );
         }
         root.child(self.status(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, UpdateTime, current_version, elapsed_label};
+
+    #[test]
+    fn time_uses_whole_minutes_hours_and_days_in_slovak() {
+        for (elapsed, label) in [
+            (0, "práve teraz"),
+            (59, "práve teraz"),
+            (60, "pred minútou"),
+            (119, "pred minútou"),
+            (120, "pred 2 minútami"),
+            (3599, "pred 59 minútami"),
+            (3600, "pred hodinou"),
+            (7199, "pred hodinou"),
+            (7200, "pred 2 hodinami"),
+            (86399, "pred 23 hodinami"),
+            (86400, "pred dňom"),
+            (172800, "pred 2 dňami"),
+            (365 * 86400, "pred 365 dňami"),
+        ] {
+            assert_eq!(elapsed_label(elapsed), label);
+        }
+    }
+
+    #[test]
+    fn refresh_changes_the_label_without_changing_the_timestamp() {
+        let mut item = Item {
+            spec: crate::catalog::AppSpec::collector(),
+            installed: Some(crate::store::Installed {
+                version: current_version(),
+                exe: "fixture".into(),
+                previous: None,
+                updated_at: Some(1_730_000_000),
+                bundled: false,
+            }),
+            offer: None,
+            error: None,
+            busy: false,
+            checking: false,
+        };
+        let first = UpdateTime::for_item(&item, 1_729_999_900).unwrap();
+        let after = UpdateTime::for_item(&item, 1_730_000_180).unwrap();
+        assert_eq!(first.relative, "práve teraz");
+        assert_eq!(after.relative, "pred 3 minútami");
+        assert_eq!(first.detail, after.detail);
+        item.installed.as_mut().unwrap().updated_at = None;
+        assert!(UpdateTime::for_item(&item, 1_730_000_180).is_none());
     }
 }

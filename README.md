@@ -6,7 +6,9 @@ Desktopová plocha pre Windows x64 a Mac s Apple Silicon. V Ruste 1.100.1 s GPUI
 
 [**Inštalátor pre Windows x64**](https://github.com/ggxc3/collector/releases/latest/download/Collector-Setup.exe) · [Windows bez inštalácie](https://github.com/ggxc3/collector/releases/latest/download/Collector-Windows-x64.zip) · [Mac s Apple Silicon](https://github.com/ggxc3/collector/releases/latest/download/Collector-macOS-arm64.zip) · [Všetky vydania](https://github.com/ggxc3/collector/releases)
 
-Na stiahnutie z tohto súkromného repozitára sa prihlás do GitHubu účtom s prístupom k nemu. Vyber jeden balík podľa svojho zariadenia. Každý obsahuje 100mscript s filtrami a XML → CSV.
+Vyber si jeden balík podľa zariadenia. Každý obsahuje 100mscript s filtrami a XML → CSV. Na stiahnutie ani na aktualizácie od verzie 0.1.2 nepotrebuješ účet GitHub.
+
+**Ak verzia 0.1.0 alebo 0.1.1 pýta prihlásenie ku GitHubu**, zatvor Collector aj oba nástroje. Vo Windows znova spusti najnovší inštalátor bez odinštalovania pôvodnej verzie. Pri prenosnej verzii rozbaľ celý nový ZIP do nového priečinka a spúšťaj Collector z neho. Na Macu nahraď `Collector.app` v Aplikáciách. Tento ručný krok stačí urobiť raz.
 
 **Windows s inštalátorom.** Spusti `Collector-Setup.exe`. Po dokončení stačí ponuka **Štart → Collector**. Inštalátor môžeš zo Stiahnutých súborov odstrániť. Všetky súbory programu sú v priečinku používateľa. Otvoríš ho cez Win + R zadaním `%LOCALAPPDATA%\sk.ggxc3.collector`.
 
@@ -28,7 +30,7 @@ Pri ďalšom spustení ten istý odkaz otvorí aktualizovanú verziu. Staršiu v
 - **Kliknutie na ikonu** otvorí lokálnu aplikáciu aj bez internetu. Zelená šípka pri ikone aktualizuje iba danú aplikáciu. Oblak stiahne chýbajúcu aplikáciu.
 - **Aktualizácie** zobrazia verzie, veľkosť a prípadnú chybu. Kontrola prebehne pri štarte, každé tri hodiny alebo cez F5. Samotné balíky sa sťahujú až po kliknutí.
 - **Aktualizovať Collector** je vľavo dole. Keď je dostupná nová verzia, kliknutie stiahne overený balík. Tlačidlom **Reštartovať Collector** ho otvoríš.
-- Pri každom nástroji vidíš verziu a miestny dátum s časom. Pri predinštalovanej aplikácii ide o čas pribalenia, pri stiahnutej o čas inštalácie aktívnej verzie. Samotná kontrola verzií tento údaj nemení.
+- Vedľa názvu nástroja vidíš jeho verziu. Pod ním sa každú minútu obnovuje údaj ako „pred 12 minútami“, „pred 3 hodinami“ alebo „pred 2 dňami“. Prejdi myšou nad ikonu a uvidíš presný miestny čas. Pri pribalenom nástroji ide o čas pribalenia, pri stiahnutom o čas inštalácie aktívnej verzie. Samotná kontrola verzií tento údaj nemení.
 - **Esc** sa vráti na plochu. Klávesom Tab vyberieš ovládací prvok a Enter ho aktivuje.
 
 ## Pridanie aplikácie
@@ -58,9 +60,9 @@ ID používaj trvalé a malými písmenami bez medzier. Zmena v repozitári sa d
 
 ## Aktualizácie a súkromie
 
-100mscript a XML → CSV používajú vlastné verejné GitHub Releases. Súkromný repozitár Collectora slúži pre jeho vlastné vydania. Používa sa prihlásený GitHub CLI v bežnom umiestnení alebo samostatná premenná prostredia `COLLECTOR_GITHUB_TOKEN` s prístupom **Contents / Read** len k tomuto repozitáru. Prístupové údaje do aplikácie nevkladaj. Bez tohto oprávnenia ostávajú dostupné lokálne aplikácie aj verejné aktualizácie.
+Collector, 100mscript a XML → CSV používajú vlastné verejné GitHub Releases. Kontrola verzií aj sťahovanie začínajú bez prihlásenia. Ak pôvodný repozitár Collectora vráti HTTP 404 a máš výslovne nastavenú premennú `COLLECTOR_GITHUB_TOKEN`, Collector zopakuje požiadavku s týmto tokenom. Táto možnosť je určená len na prístup k súkromnej kópii v `ggxc3/collector` s oprávnením **Contents / Read**. Iným repozitárom sa token neposiela. Prístupové údaje do aplikácie nevkladaj.
 
-Pre zákazníkov bez prístupu ku kódu môžeš pri zostavení nastaviť `COLLECTOR_RELEASE_REPO` na `vlastnik/baliky`. Vo workflow **Release (semver)** ide o premennú v Settings → Secrets and variables → Actions → Variables. Takáto zostava kontroluje verejné GitHub Releases vo zvolenom repozitári a naďalej vyžaduje pôvodný podpis Collectora. Workflow vždy publikuje súkromne. Ak sa rozhodneš balíky distribuovať verejne, do samostatného repozitára vlož len schválené EXE, ZIP a príslušné podpisy s rovnakým tagom. Rovnaký zdroj nastav už pri prvej zákazníckej zostave.
+Workflow **Release (semver)** publikuje vydanie v repozitári, v ktorom ho spustíš. Jeho viditeľnosť platí pre kód aj vydania. Ak chceš distribuovať podpísané balíky cez samostatný verejný repozitár, nastav pred zostavením `COLLECTOR_RELEASE_REPO` na `vlastnik/baliky` v Settings → Secrets and variables → Actions → Variables. Tým zmeníš zdroj aktualizácií v danej zostave. Do samostatného repozitára treba ešte publikovať schválené balíky a podpisy s rovnakým tagom. Overovanie podpisu Collectora ostane zapnuté.
 
 Každý nový balík musí obsahovať SHA-256 v [metadátach GitHubu](https://docs.github.com/en/rest/releases/assets). Všetky tri vlastné aplikácie vyžadujú aj podpis Ed25519. Výnimkou sú presne určené odtlačky troch balíkov vydaných pred zavedením podpisov. Pri pridanej aplikácii bez `key` je zdrojom dôvery GitHub a kontroluje sa iba SHA-256. Pre novú aplikáciu odporúčam zapnúť aj podpisovanie.
 
@@ -78,7 +80,7 @@ cargo run --locked
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked github_download -- --ignored
+cargo test --locked -- --ignored
 ```
 
 Vyžaduje sa Xcode s Metal na Macu alebo Visual Studio Build Tools a Windows SDK vo Windows. Na Macu vytvorí `cargo run --features preview -- --preview` náhľady s ukážkovými verziami v `target/`. Priečinok pre stav a balíky možno pre testy presmerovať cez `COLLECTOR_HOME`. Inak je v `sk.ggxc3.collector` v Application Support alebo LocalAppData.

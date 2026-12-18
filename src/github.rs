@@ -1,14 +1,15 @@
 //! Release checks only read metadata. Downloading requires an explicit UI action.
-use crate::catalog::{AppSpec, SELF_REPO};
+use crate::catalog::{AppSpec, SELF_ID, SELF_REPO};
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
-use reqwest::blocking::Client;
+use reqwest::{
+    StatusCode,
+    blocking::{Client, RequestBuilder},
+};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const METADATA_LIMIT: u64 = 2 * 1024 * 1024;
@@ -152,33 +153,19 @@ impl Github {
     }
 
     pub fn check(&self, spec: &AppSpec) -> Result<Option<Offer>> {
-        let private = spec.repo == SELF_REPO;
-        let endpoint = if private {
-            "releases?per_page=20"
-        } else {
-            "releases/latest"
-        };
         let data = self.get(
-            &spec.repo,
-            endpoint,
+            spec,
+            "releases/latest",
             "application/vnd.github+json",
             METADATA_LIMIT,
         )?;
-        if private {
-            let releases: Vec<Release> = serde_json::from_slice(&data)?;
-            let Some(release) = releases.into_iter().find(|r| !r.draft && !r.prerelease) else {
-                return Ok(None);
-            };
-            release_for(spec, release)
-        } else {
-            release_for(spec, serde_json::from_slice(&data)?)
-        }
+        release_for(spec, serde_json::from_slice(&data)?)
     }
 
     pub fn download(&self, spec: &AppSpec, offer: &Offer) -> Result<Vec<u8>> {
         let fetch = |id, size| {
             self.get(
-                &spec.repo,
+                spec,
                 &format!("releases/assets/{id}"),
                 "application/octet-stream",
                 size,
@@ -190,36 +177,53 @@ impl Github {
         Ok(data)
     }
 
-    fn get(&self, repo: &str, endpoint: &str, accept: &str, limit: u64) -> Result<Vec<u8>> {
-        let path = format!("repos/{repo}/{endpoint}");
-        let mut req = self
+    fn request(&self, repo: &str, endpoint: &str, accept: &str, limit: u64) -> RequestBuilder {
+        let request = self
             .http
-            .get(format!("https://api.github.com/{path}"))
+            .get(format!("https://api.github.com/repos/{repo}/{endpoint}"))
             .header("Accept", accept);
-        if repo == SELF_REPO {
-            if let Ok(token) = std::env::var("COLLECTOR_GITHUB_TOKEN") {
-                req = req.bearer_auth(token);
-            } else {
-                return private_api(&path, accept, limit);
-            }
-        }
         if limit <= METADATA_LIMIT {
-            req = req.timeout(Duration::from_secs(20));
+            request.timeout(Duration::from_secs(20))
+        } else {
+            request
         }
-        let response = req
-            .send()
-            .map_err(|_| anyhow::anyhow!("GitHub nie je dostupný. Skontroluj pripojenie."))?;
+    }
+
+    fn get(&self, spec: &AppSpec, endpoint: &str, accept: &str, limit: u64) -> Result<Vec<u8>> {
+        // Public metadata, signatures and executables all work without GitHub CLI.
+        // Never send a stale token on the first request, even on a developer's Mac.
+        let request = || self.request(&spec.repo, endpoint, accept, limit);
+        let send = |req: RequestBuilder| {
+            req.send()
+                .map_err(|_| anyhow::anyhow!("GitHub nie je dostupný. Skontroluj pripojenie."))
+        };
+        let mut response = send(request())?;
+        if allow_private_retry(spec, response.status())
+            && let Ok(token) = std::env::var("COLLECTOR_GITHUB_TOKEN")
+            && !token.trim().is_empty()
+        {
+            response = send(request().bearer_auth(token.trim()))?;
+        }
         let code = response.status();
-        if code.as_u16() == 403 || code.as_u16() == 429 {
-            bail!("GitHub obmedzil prístup. Skús to neskôr.");
+        match code {
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
+                bail!("GitHub obmedzil prístup. Skús to neskôr.")
+            }
+            StatusCode::NOT_FOUND => bail!("Vydanie alebo súbor na GitHube nie je dostupný."),
+            _ => ensure!(
+                code.is_success(),
+                "GitHub nevrátil balík (HTTP {}).",
+                code.as_u16()
+            ),
         }
-        ensure!(
-            code.is_success(),
-            "GitHub nevrátil balík (HTTP {}).",
-            code.as_u16()
-        );
         read_limited(response, limit)
     }
+}
+
+// GitHub conceals private repositories behind 404. Only the original Collector
+// may retry with an explicitly configured read token, never a mirror or a tool.
+fn allow_private_retry(spec: &AppSpec, status: StatusCode) -> bool {
+    status == StatusCode::NOT_FOUND && spec.id == SELF_ID && spec.repo == SELF_REPO
 }
 
 fn read_limited(input: impl Read, limit: u64) -> Result<Vec<u8>> {
@@ -233,60 +237,6 @@ fn read_limited(input: impl Read, limit: u64) -> Result<Vec<u8>> {
         "Súbor prekročil povolenú veľkosť."
     );
     Ok(output)
-}
-
-// Delegate authenticated requests to the installed CLI, without extracting its credentials.
-fn private_api(path: &str, accept: &str, limit: u64) -> Result<Vec<u8>> {
-    let exe = [
-        "/opt/homebrew/bin/gh",
-        "/usr/local/bin/gh",
-        r"C:\Program Files\GitHub CLI\gh.exe",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_absolute() && p.is_file())
-    .context("Súkromný Collector vyžaduje prihlásenie cez GitHub CLI alebo prístupový token.")?;
-    let mut cmd = Command::new(exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .args([
-            "api",
-            "--hostname",
-            "github.com",
-            "-H",
-            &format!("Accept: {accept}"),
-            path,
-        ])
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let stream = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || read_limited(stream, limit));
-    let deadline = std::time::Instant::now()
-        + Duration::from_secs(if limit <= METADATA_LIMIT { 25 } else { 160 });
-    while child.try_wait()?.is_none() {
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("GitHub neodpovedal včas.");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let data = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Čítanie zlyhalo."))??;
-    ensure!(
-        child.wait()?.success(),
-        "Súkromný Collector nie je dostupný. Skontroluj pripojenie a prihlásenie v GitHub CLI."
-    );
-    Ok(data)
 }
 
 #[cfg(any(test, all(feature = "preview", target_os = "macos")))]
@@ -311,9 +261,46 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
-    #[ignore = "Uses a local account with read access to the private Collector releases"]
-    fn private_release_check() {
-        Github::new().unwrap().check(&AppSpec::collector()).unwrap();
+    fn public_requests_do_not_need_credentials() {
+        let github = Github::new().unwrap();
+        let mut spec = AppSpec::collector();
+        spec.repo = SELF_REPO.into();
+        for path in ["releases/latest", "releases/assets/42"] {
+            let req = github
+                .request(&spec.repo, path, "application/octet-stream", 64)
+                .build()
+                .unwrap();
+            assert!(!req.headers().contains_key(reqwest::header::AUTHORIZATION));
+            assert_eq!(req.url().path(), format!("/repos/{SELF_REPO}/{path}"));
+        }
+        for status in [
+            StatusCode::OK,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(!allow_private_retry(&spec, status));
+        }
+        assert!(allow_private_retry(&spec, StatusCode::NOT_FOUND));
+        spec.repo = "org/mirror".into();
+        assert!(!allow_private_retry(&spec, StatusCode::NOT_FOUND));
+        spec.repo = SELF_REPO.into();
+        spec.id = "tool".into();
+        assert!(!allow_private_retry(&spec, StatusCode::NOT_FOUND));
+    }
+
+    #[test]
+    #[ignore = "Downloads the current public, signed Collector update"]
+    fn public_collector_download() {
+        let github = Github::new().unwrap();
+        let spec = AppSpec::collector();
+        let offer = github
+            .check(&spec)
+            .unwrap()
+            .expect("signed platform release");
+        assert!(offer.signature.is_some());
+        let data = github.download(&spec, &offer).unwrap();
+        assert!(data.starts_with(if cfg!(windows) { b"MZ" } else { b"PK" }));
+        println!("Collector {} verified", offer.version);
     }
 
     #[test]

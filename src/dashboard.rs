@@ -59,7 +59,7 @@ impl Item {
 
     pub fn date_label(&self) -> &'static str {
         if self.installed.as_ref().is_some_and(|i| i.bundled) {
-            "V balíku od"
+            "Pribalené"
         } else {
             "Aktualizované"
         }
