@@ -174,6 +174,14 @@ impl AppSpec {
     }
 }
 
+/// Live download tests inspect the published Windows files on either dev host.
+/// Only the test fixture overrides the host package. No downloaded EXE is run.
+#[cfg(test)]
+pub fn windows_release_fixture(mut spec: AppSpec) -> AppSpec {
+    spec.macos = Some(spec.package_for("windows", "x86_64").unwrap());
+    spec
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

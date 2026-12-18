@@ -44,18 +44,14 @@ jobs:
           if git show-ref --verify --quiet "refs/tags/v$version"; then exit 1; fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
       - id: tools
-        name: Resolve current stable tools for both platforms
+        name: Resolve stable versions of the bundled tools
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/resolve-tools.py >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-2022]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2022
     timeout-minutes: 90
     env:
       VERSION_OVERRIDE: ${{ needs.prepare.outputs.version }}
@@ -83,17 +79,19 @@ jobs:
           python-version: "3.13"
       - run: python scripts/version.py
       - run: cargo test --workspace --locked
-      - name: Build full downloads and small updates
+      - name: Build the portable Windows ZIP and updater
         shell: bash
         run: bash scripts/release-bundles.sh
       - name: Install, check all files and uninstall on Windows
-        if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/installer.ps1 -Version $env:VERSION_OVERRIDE -SmokeTest
       - uses: actions/upload-artifact@v4
         with:
-          name: package-${{ matrix.os }}
-          path: target/packages/*
+          name: package-windows-2022
+          path: |
+            target/packages/Collector-Setup.exe
+            target/packages/Collector-Windows-x64.zip
+            target/packages/Collector_${{ needs.prepare.outputs.version }}.exe
           if-no-files-found: error
 
   publish:
@@ -111,14 +109,13 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
+          name: package-windows-2022
           path: target/dist
-          pattern: package-*
-          merge-multiple: true
       - name: Sign release assets
         env:
           COLLECTOR_SIGNING_KEY: ${{ secrets.COLLECTOR_SIGNING_KEY }}
         run: bash scripts/sign.sh target/dist/*.exe target/dist/*.zip
-      - name: Verify all five packages, signatures and bundled tools
+      - name: Verify Windows installer, portable ZIP, updater, signatures and bundled tools
         run: python3 -B scripts/verify-release.py
       - name: Publish the tested version
         env:

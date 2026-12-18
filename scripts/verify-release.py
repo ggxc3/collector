@@ -1,7 +1,6 @@
-"""Gate publishing on complete packages, tool versions and the embedded trust key."""
+"""Check all Windows packages, tool versions and signatures before publishing."""
 import os
 from pathlib import Path
-import plistlib
 import re
 import subprocess
 import tempfile
@@ -38,10 +37,8 @@ def verify(directory, version, measure, xml):
         parse(value)
     setup = "Collector-Setup.exe"
     win = "Collector-Windows-x64.zip"
-    mac = "Collector-macOS-arm64.zip"
     update_win = f"Collector_{version}.exe"
-    update_mac = f"Collector_{version}_macos_arm64.zip"
-    packages = {setup, win, mac, update_win, update_mac}
+    packages = {setup, win, update_win}
     required = packages | {name + ".sig" for name in packages}
     check({f.name for f in directory.iterdir()} == required, "Neúplné alebo neočakávané súbory")
     verify_signatures(directory, packages)
@@ -59,21 +56,6 @@ def verify(directory, version, measure, xml):
             check(archive.read(base + filename).startswith(b"MZ"), filename)
         for folder in ("filters", "filtre_5G"):
             check(any(n.startswith(f"Tools/100mscript/{folder}/") for n in archive.namelist()), folder)
-    with zipfile.ZipFile(directory / mac) as full, zipfile.ZipFile(directory / update_mac) as small:
-        base = "Collector.app/Contents/"
-        for archive in (full, small):
-            check(archive.testzip() is None, mac)
-            plist = plistlib.loads(archive.read(base + "Info.plist"))
-            check(plist["CFBundleShortVersionString"] == version, "Verzia Collectora")
-            check(archive.getinfo(base + "MacOS/collector").external_attr >> 16 & 0o111, mac)
-        check(not any("/Tools/" in n for n in small.namelist()), update_mac)
-        for app, filename, expected in [
-            ("100mscript", "100mscript.app/Contents/MacOS/100mscript", measure),
-            ("xmltocsv", "XmlToCsv.app/Contents/MacOS/xmltocsv", xml),
-        ]:
-            prefix = base + f"Resources/Tools/{app}/"
-            check(full.read(prefix + "version.txt").decode().strip() == expected, app)
-            check(full.getinfo(prefix + filename).external_attr >> 16 & 0o111, filename)
     print(f"Overené vydanie {version}, 100mscript {measure}, XML → CSV {xml}.")
 
 

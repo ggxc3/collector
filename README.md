@@ -1,14 +1,14 @@
 # Collector
 
-Desktopová plocha pre Windows x64 a Mac s Apple Silicon. V Ruste 1.100.1 s GPUI 0.3 a GPUI Kit 1.0.
+Desktopová plocha pre Windows x64 v Ruste 1.100.1 s GPUI 0.3 a GPUI Kit 1.0. Na Macu s Apple Silicon môžeš aplikáciu vyvíjať a testovať lokálne.
 
 ## Stiahnuť najnovšiu verziu
 
-[**Inštalátor pre Windows x64**](https://github.com/ggxc3/collector/releases/latest/download/Collector-Setup.exe) · [Windows bez inštalácie](https://github.com/ggxc3/collector/releases/latest/download/Collector-Windows-x64.zip) · [Mac s Apple Silicon](https://github.com/ggxc3/collector/releases/latest/download/Collector-macOS-arm64.zip) · [Všetky vydania](https://github.com/ggxc3/collector/releases)
+[**Inštalátor pre Windows x64**](https://github.com/ggxc3/collector/releases/latest/download/Collector-Setup.exe) · [Windows bez inštalácie](https://github.com/ggxc3/collector/releases/latest/download/Collector-Windows-x64.zip) · [Všetky vydania](https://github.com/ggxc3/collector/releases)
 
 Vyber si jeden balík podľa zariadenia. Každý obsahuje 100mscript s filtrami a XML → CSV. Na stiahnutie ani na aktualizácie od verzie 0.1.2 nepotrebuješ účet GitHub.
 
-**Ak verzia 0.1.0 alebo 0.1.1 pýta prihlásenie ku GitHubu**, zatvor Collector aj oba nástroje. Vo Windows znova spusti najnovší inštalátor bez odinštalovania pôvodnej verzie. Pri prenosnej verzii rozbaľ celý nový ZIP do nového priečinka a spúšťaj Collector z neho. Na Macu nahraď `Collector.app` v Aplikáciách. Tento ručný krok stačí urobiť raz.
+**Ak verzia 0.1.0 alebo 0.1.1 pýta prihlásenie ku GitHubu**, zatvor Collector aj oba nástroje. Vo Windows znova spusti najnovší inštalátor bez odinštalovania pôvodnej verzie. Pri prenosnej verzii rozbaľ celý nový ZIP do nového priečinka a spúšťaj Collector z neho. Tento ručný krok stačí urobiť raz.
 
 **Windows s inštalátorom.** Spusti `Collector-Setup.exe`. Po dokončení stačí ponuka **Štart → Collector**. Inštalátor môžeš zo Stiahnutých súborov odstrániť. Všetky súbory programu sú v priečinku používateľa. Otvoríš ho cez Win + R zadaním `%LOCALAPPDATA%\sk.ggxc3.collector`.
 
@@ -22,8 +22,6 @@ sk.ggxc3.collector\
 Pri ďalšom spustení ten istý odkaz otvorí aktualizovanú verziu. Staršiu verziu si Collector ponecháva kvôli návratu späť. Program odinštaluješ cez Nastavenia → Aplikácie. Stiahnuté verzie v `installed` ostanú zachované aj pre prenosnú kópiu na rovnakom účte.
 
 **Windows bez inštalácie.** Rozbaľ ZIP napríklad do `C:\Collector`. Spúšťaj `C:\Collector\Collector.exe`. Ponechaj pri ňom priečinok `Tools`. Samotný ZIP môžeš vymazať. Aktualizácie sa ukladajú do rovnakého používateľského priečinka `installed` ako pri inštalátore. Rozbalený priečinok je potrebný aj po aktualizácii.
-
-**Mac.** Rozbaľ ZIP a presuň `Collector.app` do priečinka Aplikácie. Aktualizácie sa uložia do `~/Library/Application Support/sk.ggxc3.collector/installed`.
 
 ## Používanie
 
@@ -49,11 +47,10 @@ repo = "vlastnik/merac"
 description = "Spracovanie meraní"
 ```
 
-Takýto nástroj môže byť samostatná aplikácia v Ruste. Nevyžaduje špeciálne knižnice ani spoločnú verziu GPUI. Stabilné vydanie s tagom `v1.2.3` štandardne obsahuje `merac_1.2.3.exe` a/alebo `merac_1.2.3_macos_arm64.zip` s cestou `merac.app/Contents/MacOS/merac`. Pre vlastné názvy alebo filtre v ZIP doplň príslušné riadky pod daný záznam.
+Takýto nástroj môže byť samostatná aplikácia v Ruste. Nevyžaduje špeciálne knižnice ani spoločnú verziu GPUI. Stabilné vydanie s tagom `v1.2.3` pre Windows štandardne obsahuje `merac_1.2.3.exe`. Pre vlastné názvy alebo filtre v ZIP doplň pod daný záznam riadok s nastavením balíka.
 
 ```toml
 windows = { asset = "Merac_{version}_windows_x64.zip", bin = "Merac.exe" }
-macos = { asset = "Merac_{version}_macos_arm64.zip", bin = "Merac.app/Contents/MacOS/merac" }
 ```
 
 ID používaj trvalé a malými písmenami bez medzier. Zmena v repozitári sa do nasadených verzií prenesie až vydaním nového Collectora.
@@ -85,16 +82,18 @@ cargo test --locked -- --ignored
 
 Vyžaduje sa Xcode s Metal na Macu alebo Visual Studio Build Tools a Windows SDK vo Windows. Na Macu vytvorí `cargo run --features preview -- --preview` náhľady s ukážkovými verziami v `target/`. Priečinok pre stav a balíky možno pre testy presmerovať cez `COLLECTOR_HOME`. Inak je v `sk.ggxc3.collector` v Application Support alebo LocalAppData.
 
-Vo Windows zostav `cargo build --release --locked`. Na Macu spusti `bash scripts/package-macos.sh` pre `target/release/Collector.app` a ZIP v `target/dist`. Voliteľne odovzdaj skriptu ako argumenty už zostavené balíky `100mscript.app` a `XmlToCsv.app` na prvé spustenie bez internetu. Pre vývoj možno cestu k priečinku Tools nastaviť v `COLLECTOR_TOOLS`.
+GitHub Actions testuje a zostavuje aplikácie iba pre Windows x64. Lokálne vo Windows použi `cargo build --release --locked`. Voliteľné sieťové testy cez `cargo test --locked -- --ignored` na oboch systémoch overujú balíky pre Windows v dočasnom priečinku. Stiahnuté EXE nespúšťajú.
+
+Na Macu použi na vývoj `cargo run --locked` a `cargo test --locked`. Na otestovanie s nástrojmi nastav `COLLECTOR_TOOLS` na priečinok s lokálnymi zostavami. Voliteľne spusti `bash scripts/package-macos.sh` s cestami k `100mscript.app` a `XmlToCsv.app` ako argumentmi. Vznikne lokálny balík `target/release/Collector.app` a ZIP v `target/dist`. GitHub tieto balíky pre Mac nevydáva.
 
 ### Vydať novú verziu
 
 1. Na GitHube otvor [Actions → Release (semver)](https://github.com/ggxc3/collector/actions/workflows/release.yml), klikni na **Run workflow** a vyber vetvu `main`.
 2. Zvoľ `patch`, `minor`, `major` alebo zadaj vyššie číslo `X.Y.Z`. Počas zostavenia ponechaj vetvu `main` na tom istom commite. Pri súbežnej zmene sa vydanie zastaví pred odoslaním značky.
-3. Workflow otestuje obe platformy, inštaláciu a odinštalovanie vo Windows, overí podpisy a obsah balíkov, zapíše číslo verzie do `main` a vytvorí značku `vX.Y.Z`. V [Releases](https://github.com/ggxc3/collector/releases/latest) sa objaví nové vydanie s označením Latest. Odkazy na stiahnutie v úvode sa nemenia.
+3. Workflow na Windows x64 otestuje aplikáciu, inštaláciu a odinštalovanie. Na Linuxe pripraví verziu, podpíše a skontroluje balíky, zapíše číslo verzie do `main` a vytvorí značku `vX.Y.Z`. V [Releases](https://github.com/ggxc3/collector/releases/latest) sa objaví nové vydanie s označením Latest. Odkazy na stiahnutie v úvode sa nemenia.
 
-Obe platformy dostanú rovnaké stabilné verzie nástrojov vybrané pri štarte vydania. Pre pôvodné 100mscript 0.4.0 a XML → CSV 0.2.0 používa [výber verzií](scripts/resolve-tools.py) otestované commity s novým GPUI a podporou Macu. Pri novších vydaniach sa použije commit príslušnej značky. Neskoršiu samostatnú aktualizáciu nástroja ponúkne Collector aj bez nového vydania plochy.
+Inštalátor a prenosný ZIP dostanú rovnaké stabilné verzie nástrojov vybrané pri štarte vydania. Pre pôvodné 100mscript 0.4.0 a XML → CSV 0.2.0 používa [výber verzií](scripts/resolve-tools.py) otestované commity s novým GPUI. Pri novších vydaniach sa použije commit príslušnej značky. Neskoršiu samostatnú aktualizáciu nástroja ponúkne Collector aj bez nového vydania plochy.
 
-Plné balíky majú stále názvy. Menšie súbory `Collector_X.Y.Z.exe` a `Collector_X.Y.Z_macos_arm64.zip` slúžia na aktualizáciu samotnej plochy. Balíky majú podpisy Ed25519 v samostatných súboroch `.sig`. Balík pre Mac má lokálny podpis bez notarizácie a EXE nemá podpis Authenticode.
+Inštalátor `Collector-Setup.exe` a prenosný ZIP `Collector-Windows-x64.zip` majú stále názvy. Menší súbor `Collector_X.Y.Z.exe` slúži na aktualizáciu samotnej plochy. Všetky tri balíky majú podpisy Ed25519 v samostatných súboroch `.sig`. EXE nemá podpis Authenticode.
 
-Na samostatné skúšobné zostavenie s pevne vybranými commitmi slúži [Offline bundle](.github/workflows/offline.yml). Výsledok nájdeš v Artifacts daného behu. Číslo verzie a zoznam vydaní zostanú nezmenené.
+Na samostatné skúšobné zostavenie pre Windows s pevne vybranými commitmi slúži [Offline bundle](.github/workflows/offline.yml). Výsledný ZIP nájdeš v Artifacts daného behu. Číslo verzie a zoznam vydaní zostanú nezmenené.

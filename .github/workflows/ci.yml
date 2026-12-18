@@ -8,11 +8,8 @@ permissions:
 
 jobs:
   desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-2022]
-    runs-on: ${{ matrix.os }}
+    name: desktop (windows-2022)
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -22,14 +19,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - if: runner.os == 'Windows'
-        run: cargo build --release --locked -p collector
-      - if: runner.os == 'macOS'
-        run: bash scripts/package-macos.sh
+      - run: cargo build --release --locked -p collector
       - uses: actions/upload-artifact@v4
         with:
-          name: Collector-${{ matrix.os }}
-          path: |
-            target/release/collector.exe
-            target/dist/Collector_*.zip
+          name: Collector-windows-2022
+          path: target/release/collector.exe
           if-no-files-found: error

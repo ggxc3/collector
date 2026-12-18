@@ -289,17 +289,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Downloads the current public, signed Collector update"]
+    #[ignore = "Downloads the current public, signed Windows update"]
     fn public_collector_download() {
         let github = Github::new().unwrap();
-        let spec = AppSpec::collector();
+        let spec = crate::catalog::windows_release_fixture(AppSpec::collector());
         let offer = github
             .check(&spec)
             .unwrap()
-            .expect("signed platform release");
+            .expect("signed Windows release");
         assert!(offer.signature.is_some());
         let data = github.download(&spec, &offer).unwrap();
-        assert!(data.starts_with(if cfg!(windows) { b"MZ" } else { b"PK" }));
+        assert!(data.starts_with(b"MZ"));
         println!("Collector {} verified", offer.version);
     }
 

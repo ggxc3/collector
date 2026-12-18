@@ -1,4 +1,4 @@
-"""Resolve the same two stable releases for both desktop platforms."""
+"""Resolve the stable tools to include in the Windows installer and portable ZIP."""
 import json
 import re
 import subprocess
@@ -6,7 +6,7 @@ import subprocess
 from version import parse
 
 
-# The original releases predate the GPUI upgrade and the Mac XML package.
+# The original releases predate the GPUI upgrade.
 # Use the tested rebuilds for those two versions and the release commits thereafter.
 STARTERS = {
     "measure": ("100mscript", "0.4.0", "ae278db73b0d5d549a279d2b17ba4eec149a443f"),

@@ -556,29 +556,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Network smoke test for GitHub metadata, package verification and isolated installation"]
+    #[ignore = "Download and verify the Windows tools in a temporary directory"]
     fn github_download() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
         let github = Github::new().unwrap();
         for spec in catalog::parse(BUILTINS).unwrap() {
-            if let Some(offer) = github.check(&spec).unwrap() {
-                let installed = store.install(&spec, &offer).unwrap();
-                assert!(installed.exe.is_file());
-                if spec.id == "100mscript" {
-                    let dir = installed.exe.parent().unwrap();
-                    let resources = if cfg!(target_os = "macos") {
-                        dir.parent().unwrap().join("Resources")
-                    } else {
-                        dir.to_owned()
-                    };
-                    assert!(resources.join("filters").is_dir());
-                    assert!(resources.join("filtre_5G").is_dir());
-                }
-                println!("{} {}", spec.name, installed.version);
-            } else {
-                assert!(spec.id == "xmltocsv" && cfg!(target_os = "macos"));
+            let spec = catalog::windows_release_fixture(spec);
+            let offer = github.check(&spec).unwrap().expect("Windows release");
+            let installed = store.install(&spec, &offer).unwrap();
+            assert!(installed.exe.is_file());
+            if spec.id == "100mscript" {
+                let resources = installed.exe.parent().unwrap();
+                assert!(resources.join("filters").is_dir());
+                assert!(resources.join("filtre_5G").is_dir());
             }
+            println!("{} {}", spec.name, installed.version);
         }
     }
 }
