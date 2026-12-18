@@ -27,6 +27,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     outputs:
       version: ${{ steps.version.outputs.value }}
+      measure_sha: ${{ steps.tools.outputs.measure_sha }}
+      measure_version: ${{ steps.tools.outputs.measure_version }}
+      xml_sha: ${{ steps.tools.outputs.xml_sha }}
+      xml_version: ${{ steps.tools.outputs.xml_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,6 +43,11 @@ jobs:
           version=$(python3 scripts/version.py)
           if git show-ref --verify --quiet "refs/tags/v$version"; then exit 1; fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
+      - id: tools
+        name: Resolve current stable tools for both platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/resolve-tools.py >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -47,11 +56,26 @@ jobs:
       matrix:
         os: [macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     env:
       VERSION_OVERRIDE: ${{ needs.prepare.outputs.version }}
       COLLECTOR_RELEASE_REPO: ${{ vars.COLLECTOR_RELEASE_REPO }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ggxc3/100mscript
+          ref: ${{ needs.prepare.outputs.measure_sha }}
+          path: inputs/100mscript
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ggxc3/xmltocsv
+          ref: ${{ needs.prepare.outputs.xml_sha }}
+          path: inputs/xmltocsv
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
@@ -59,18 +83,17 @@ jobs:
           python-version: "3.13"
       - run: python scripts/version.py
       - run: cargo test --workspace --locked
-      - if: runner.os == 'Windows'
+      - name: Build full downloads and small updates
         shell: bash
-        run: |
-          cargo build --release --locked -p collector
-          mkdir -p target/dist
-          cp target/release/collector.exe "target/dist/Collector_${VERSION_OVERRIDE}.exe"
-      - if: runner.os == 'macOS'
-        run: bash scripts/package-macos.sh
+        run: bash scripts/release-bundles.sh
+      - name: Install, check all files and uninstall on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/installer.ps1 -Version $env:VERSION_OVERRIDE -SmokeTest
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.os }}
-          path: target/dist/*
+          path: target/packages/*
           if-no-files-found: error
 
   publish:
@@ -80,6 +103,8 @@ jobs:
       contents: write
     env:
       VERSION_OVERRIDE: ${{ needs.prepare.outputs.version }}
+      MEASURE_VERSION: ${{ needs.prepare.outputs.measure_version }}
+      XML_VERSION: ${{ needs.prepare.outputs.xml_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,15 +118,23 @@ jobs:
         env:
           COLLECTOR_SIGNING_KEY: ${{ secrets.COLLECTOR_SIGNING_KEY }}
         run: bash scripts/sign.sh target/dist/*.exe target/dist/*.zip
+      - name: Verify all five packages, signatures and bundled tools
+        run: python3 -B scripts/verify-release.py
       - name: Publish the tested version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version=$(python3 scripts/version.py)
+          sed -e "s/@VERSION@/$version/g" \
+              -e "s/@MEASURE@/$MEASURE_VERSION/g" \
+              -e "s/@XML@/$XML_VERSION/g" \
+              -e "s|@BASE@|https://github.com/$GITHUB_REPOSITORY/releases/download/v$version|g" \
+              scripts/release-notes.md > target/notes.md
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
           git commit -m "Release v$version [skip ci]"
           git tag -a "v$version" -m "Release v$version"
           git push --atomic origin HEAD:main "v$version"
-          gh release create "v$version" target/dist/* --verify-tag --generate-notes --title "v$version"
+          gh release create "v$version" target/dist/* --verify-tag --latest \
+            --title "Collector v$version" --notes-file target/notes.md
