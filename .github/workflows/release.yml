@@ -49,6 +49,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       VERSION_OVERRIDE: ${{ needs.prepare.outputs.version }}
+      COLLECTOR_RELEASE_REPO: ${{ vars.COLLECTOR_RELEASE_REPO }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

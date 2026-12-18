@@ -44,8 +44,8 @@ fn button(
         .border_1()
         .border_color(transparent_black())
         .hover(|d| match op {
-            Op::Download(_) => d.bg(white()),
-            Op::Open(_) | Op::OpenLocal(_) => d.bg(rgba(0xffffff12)).border_color(rgba(0xffffff30)),
+            Op::Download(_) | Op::Restart => d.bg(white()),
+            Op::Open(_) => d.bg(rgba(0xffffff12)).border_color(rgba(0xffffff30)),
             _ => d.bg(rgba(0xffffff1c)),
         })
         .active(|d| {
@@ -143,27 +143,30 @@ fn notification(n: usize, item: &Item, cx: &Context<Dashboard>) -> AnyElement {
     div()
         .absolute()
         .top(px(9.))
-        .right(px(24.))
+        .right(px(33.))
         .child(badge)
         .into_any_element()
 }
 
-fn tile(
-    index: usize,
-    id: &str,
-    name: &str,
-    caption: &str,
-    tip: String,
-    local: bool,
-    cx: &Context<Dashboard>,
-) -> Div {
-    let op = if local {
-        Op::OpenLocal(index)
-    } else {
-        Op::Open(index)
-    };
-    let action = button((if local { "local" } else { "tile" }, index), tip, op, cx)
+fn timestamp(item: &Item) -> Option<String> {
+    let seconds = item.installed.as_ref()?.updated_at?;
+    let time = jiff::Timestamp::from_second(seconds)
+        .ok()?
+        .to_zoned_datetime(jiff::tz::TimeZone::system());
+    Some(time.strftime("%d. %m. %Y · %H:%M").to_string())
+}
+
+fn tile(index: usize, item: &Item, caption: &str, mut tip: String, cx: &Context<Dashboard>) -> Div {
+    let id = &item.spec.id;
+    let name = &item.spec.name;
+    let stamp = timestamp(item);
+    if let Some(time) = &stamp {
+        tip.push_str(&format!(" • {} {time}", item.date_label()));
+    }
+    let action = button(("tile", index), tip, Op::Open(index), cx)
         .flex_col()
+        .justify_start()
+        .pt(px(14.))
         .gap_0()
         .size_full()
         .rounded(px(20.))
@@ -186,12 +189,22 @@ fn tile(
                 .text_color(rgb(0xd0e2ef))
                 .truncate()
                 .max_w(px(144.)),
-        );
+        )
+        .when_some(stamp, |d, time| {
+            d.child(
+                h_flex()
+                    .gap_1p5()
+                    .mt(px(4.))
+                    .text_color(rgb(0xd0e2ef))
+                    .child(icon("clock", 12.))
+                    .child(label(time, 12.)),
+            )
+        });
     div()
         .relative()
         .flex_none()
-        .w(px(160.))
-        .h(px(174.))
+        .w(px(178.))
+        .h(px(194.))
         .child(action)
 }
 
@@ -250,14 +263,6 @@ impl Dashboard {
                     .child(label("Collector", 22.).font_semibold()),
             )
             .child(tabs)
-            .child(
-                button("add", "Pridať aplikáciu", Op::Page(Page::Add), cx)
-                    .size(px(44.))
-                    .rounded(px(14.))
-                    .bg(rgba(0xffffff0d))
-                    .border_color(rgba(0xffffff2b))
-                    .child(icon("plus", 21.)),
-            )
     }
 
     fn desktop(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -291,22 +296,11 @@ impl Dashboard {
             } else {
                 format!("{} · Podrobnosti o inštalácii", item.spec.name)
             };
-            let mut app = tile(n, &item.spec.id, &item.spec.name, &caption, tip, false, cx);
+            let mut app = tile(n, item, &caption, tip, cx);
             if item.available().is_some() || item.busy {
                 app = app.child(notification(n, item, cx));
             }
             grid = grid.child(app);
-        }
-        for (n, app) in self.shortcuts.iter().enumerate() {
-            grid = grid.child(tile(
-                n,
-                "",
-                &app.name,
-                "Lokálne",
-                format!("Spustiť {}", app.name),
-                true,
-                cx,
-            ));
         }
         div()
             .id("desktop-scroll")
@@ -354,248 +348,198 @@ impl Dashboard {
             ("check", "Plocha je pripravená".into(), MUTED)
         };
         let me = &self.items[0];
+        let (op, action, title, symbol_self) = if me.busy {
+            (
+                Op::Dismiss,
+                "Sťahujem…",
+                "Overujem novú verziu Collectora.".into(),
+                "download",
+            )
+        } else if me.pending() {
+            (
+                Op::Restart,
+                "Reštartovať Collector",
+                "Otvoriť pripravenú verziu".into(),
+                "refresh-cw",
+            )
+        } else if me.available().is_some() {
+            (
+                Op::Download(0),
+                "Aktualizovať Collector",
+                download_label(me),
+                "arrow-down-to-line",
+            )
+        } else {
+            (
+                Op::CheckSelf,
+                "Aktualizovať Collector",
+                me.error
+                    .clone()
+                    .unwrap_or_else(|| "Skontrolovať novú verziu Collectora".into()),
+                "refresh-cw",
+            )
+        };
+        let highlight = me.pending() || me.available().is_some();
         let mut footer = h_flex()
             .flex_none()
-            .h(px(55.))
+            .h(px(61.))
             .px_5()
             .gap_2()
-            .bg(rgba(0x061624ba))
+            .bg(rgba(0x061624ce))
             .border_t_1()
             .border_color(rgba(0xffffff19))
             .child(
-                button("check", "Skontrolovať aktualizácie", Op::Check, cx)
-                    .size(px(33.))
-                    .text_color(rgb(0xd4e8f4))
-                    .when(self.checking(), |d| d.child(Spinner::new().small()))
-                    .when(!self.checking(), |d| d.child(icon("refresh-cw", 16.))),
-            )
-            .child(
-                button("status", "Zobraziť verzie", Op::Page(Page::Updates), cx)
-                    .h(px(33.))
-                    .px_2()
-                    .text_color(rgb(MUTED))
-                    .child(div().text_color(rgb(color)).child(icon(symbol, 15.)))
-                    .child(label(msg, 13.)),
-            )
-            .child(div().flex_1());
-        if me.available().is_some() {
-            footer = footer.child(
-                button("self-update", download_label(me), Op::Download(0), cx)
-                    .rounded_full()
+                button("self-update", title, op, cx)
                     .px_3()
-                    .h(px(31.))
-                    .bg(rgb(MINT))
-                    .text_color(rgb(0x0b2531))
-                    .child(icon("arrow-down-to-line", 15.))
-                    .child(
-                        label(
-                            if me.busy {
-                                "Sťahujem…"
-                            } else {
-                                "Aktualizovať Collector"
-                            },
-                            13.,
-                        )
-                        .font_semibold(),
-                    ),
-            );
-        } else {
+                    .h(px(35.))
+                    .border_color(rgba(0xffffff2b))
+                    .bg(rgba(0xffffff0d))
+                    .when(highlight, |d| d.bg(rgb(MINT)).text_color(rgb(0x062335)))
+                    .when(me.checking || me.busy, |d| d.child(Spinner::new().small()))
+                    .when(!me.checking && !me.busy, |d| {
+                        d.child(icon(symbol_self, 16.))
+                    })
+                    .child(label(action, 13.).font_semibold()),
+            )
+            .child(label(format!("v{}", current_version()), 12.).text_color(rgb(MUTED)));
+        if let Some(prior) = me
+            .installed
+            .as_ref()
+            .and_then(|i| i.previous.as_ref())
+            .filter(|_| !me.busy)
+        {
             footer = footer.child(
-                button("about", "Verzia Collectora", Op::Page(Page::Updates), cx)
-                    .px_2()
-                    .h(px(33.))
-                    .text_color(rgb(MUTED))
-                    .child(label(
-                        if me.pending() {
-                            "Reštartuj Collector".into()
-                        } else {
-                            format!("Collector  {}", current_version())
-                        },
-                        13.,
-                    )),
+                button(
+                    "self-rollback",
+                    format!("Vrátiť Collector {prior}"),
+                    Op::Rollback(0),
+                    cx,
+                )
+                .size(px(32.))
+                .child(icon("rotate-ccw", 16.)),
             );
         }
-        footer
+        footer.child(div().flex_1()).child(
+            button(
+                "status",
+                "Zobraziť verzie aplikácií",
+                Op::Page(Page::Updates),
+                cx,
+            )
+            .h(px(33.))
+            .px_2()
+            .text_color(rgb(MUTED))
+            .child(div().text_color(rgb(color)).child(icon(symbol, 15.)))
+            .child(label(msg, 13.)),
+        )
     }
 
     fn panel(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
-        let updates = self.page == Page::Updates;
         let mut contents = v_flex().w_full().gap_1();
-        if updates {
-            for (n, item) in self
-                .items
-                .iter()
-                .enumerate()
-                .skip(1)
-                .chain(self.items.iter().enumerate().take(1))
-            {
-                let mut row = h_flex()
-                    .w_full()
-                    .gap_4()
-                    .py(px(if compact { 6. } else { 16. }))
-                    .border_t_1()
-                    .border_color(rgba(0xffffff1b))
-                    .child(
-                        h_flex()
-                            .size(px(54.))
-                            .flex_none()
-                            .justify_center()
-                            .child(app_icon(&item.spec.id, &item.spec.name, 54.)),
-                    );
-                let status = if item.busy {
-                    "Sťahujem a overujem balík…".into()
-                } else if item.pending() {
-                    "Zmena sa prejaví pri ďalšom spustení.".into()
-                } else if item.checking {
-                    "Kontrolujem verziu…".into()
-                } else if let Some(error) = &item.error {
-                    error.clone()
-                } else if let Some(offer) = item.available() {
-                    let from = item
-                        .installed
-                        .as_ref()
-                        .map(|a| format!("{}  →  ", a.version))
-                        .unwrap_or_default();
-                    format!("{from}{}   ·   {:.1} MB", offer.version, offer.size_mb())
-                } else if let Some(app) = &item.installed {
-                    if item.offer.is_some() {
-                        format!("{}  ·  Aktuálna verzia", app.version)
-                    } else {
-                        format!("{}  ·  Bez novšieho balíka", app.version)
-                    }
-                } else {
-                    "Pre tento systém zatiaľ nie je vydaný balík.".into()
-                };
-                row = row.child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_1()
-                        .child(
-                            label(item.spec.name.clone(), 16.)
-                                .font_semibold()
-                                .truncate(),
-                        )
-                        .child(label(status, 13.).text_color(rgb(if item.error.is_some() {
-                            0xffc899
-                        } else {
-                            MUTED
-                        }))),
+        for (n, item) in self.items.iter().enumerate().skip(1) {
+            let mut row = h_flex()
+                .w_full()
+                .gap_4()
+                .py(px(if compact { 6. } else { 16. }))
+                .border_t_1()
+                .border_color(rgba(0xffffff1b))
+                .child(
+                    h_flex()
+                        .size(px(54.))
+                        .flex_none()
+                        .justify_center()
+                        .child(app_icon(&item.spec.id, &item.spec.name, 54.)),
                 );
-                if item.busy {
-                    row = row.child(Spinner::new().color(rgb(MINT).into()));
+            let status = if item.busy {
+                "Sťahujem a overujem balík…".into()
+            } else if item.checking {
+                "Kontrolujem verziu…".into()
+            } else if let Some(error) = &item.error {
+                error.clone()
+            } else if let Some(offer) = item.available() {
+                let from = item
+                    .installed
+                    .as_ref()
+                    .map(|a| format!("{}  →  ", a.version))
+                    .unwrap_or_default();
+                format!("{from}{}   ·   {:.1} MB", offer.version, offer.size_mb())
+            } else if let Some(app) = &item.installed {
+                if item.offer.is_some() {
+                    format!("{}  ·  Aktuálna verzia", app.version)
                 } else {
-                    if let Some(prior) = item.installed.as_ref().and_then(|i| i.previous.as_ref()) {
-                        row = row.child(
-                            button(
-                                ("rollback", n),
-                                format!("Vrátiť verziu {prior}"),
-                                Op::Rollback(n),
-                                cx,
-                            )
-                            .size(px(36.))
-                            .child(icon("rotate-ccw", 17.)),
-                        );
-                    }
-                    if item.available().is_some() {
-                        row = row.child(
-                            button(("download", n), download_label(item), Op::Download(n), cx)
-                                .h(px(36.))
-                                .px_3()
-                                .bg(rgb(MINT))
-                                .text_color(rgb(0x0c2b36))
-                                .child(icon("arrow-down-to-line", 16.))
-                                .child(
-                                    label(
-                                        if item.installed.is_some() {
-                                            "Aktualizovať"
-                                        } else {
-                                            "Nainštalovať"
-                                        },
-                                        14.,
-                                    )
-                                    .font_semibold(),
-                                ),
-                        );
-                    } else if item.installed.is_some() && n != 0 {
-                        row = row.child(
-                            button(("start", n), "Otvoriť aplikáciu", Op::Open(n), cx)
-                                .h(px(36.))
-                                .px_3()
-                                .border_color(rgba(0xffffff36))
-                                .child(label("Otvoriť", 14.)),
-                        );
-                    }
+                    format!("{}  ·  Bez novšieho balíka", app.version)
                 }
-                contents = contents.child(row);
-            }
-        } else {
-            for (manifest, title, body, symbol) in [
-                (
-                    false,
-                    "Z počítača",
-                    "Vyber aplikáciu alebo spustiteľný súbor. Na plochu sa pridá odkaz.",
-                    "folder-plus",
-                ),
-                (
-                    true,
-                    "Z katalógu",
-                    "Vyber súbor TOML s aplikáciami a ich zdrojmi aktualizácií na GitHube.",
-                    "package-plus",
-                ),
-            ] {
-                contents = contents.child(
-                    button(
-                        if manifest { "import" } else { "shortcut" },
-                        title,
-                        Op::Pick(manifest),
-                        cx,
-                    )
-                    .w_full()
-                    .p_4()
-                    .gap_4()
-                    .bg(rgba(0xffffff08))
-                    .child(div().text_color(rgb(MINT)).child(icon(symbol, 25.)))
+            } else {
+                "Pre tento systém zatiaľ nie je vydaný balík.".into()
+            };
+            row = row.child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(label(title, 16.).font_semibold())
-                            .child(label(body, 13.).text_color(rgb(MUTED))),
+                        label(item.spec.name.clone(), 16.)
+                            .font_semibold()
+                            .truncate(),
                     )
-                    .child(icon("chevron-right", 17.)),
-                );
-            }
-            if !self.shortcuts.is_empty() {
-                contents = contents.child(
-                    label("Lokálne odkazy", 14.)
-                        .mt_5()
-                        .mb_1()
-                        .font_semibold()
-                        .text_color(rgb(MUTED)),
-                );
-                for (n, app) in self.shortcuts.iter().enumerate() {
-                    contents = contents.child(
-                        h_flex()
-                            .py_2()
-                            .gap_3()
-                            .child(app_icon("", &app.name, 36.))
-                            .child(label(app.name.clone(), 15.).flex_1().truncate())
+                    .child(label(status, 13.).text_color(rgb(if item.error.is_some() {
+                        0xffc899
+                    } else {
+                        MUTED
+                    })))
+                    .when_some(timestamp(item), |d, time| {
+                        d.child(
+                            label(format!("{} {time}", item.date_label()), 12.)
+                                .text_color(rgb(MUTED)),
+                        )
+                    }),
+            );
+            if item.busy {
+                row = row.child(Spinner::new().color(rgb(MINT).into()));
+            } else {
+                if let Some(prior) = item.installed.as_ref().and_then(|i| i.previous.as_ref()) {
+                    row = row.child(
+                        button(
+                            ("rollback", n),
+                            format!("Vrátiť verziu {prior}"),
+                            Op::Rollback(n),
+                            cx,
+                        )
+                        .size(px(36.))
+                        .child(icon("rotate-ccw", 17.)),
+                    );
+                }
+                if item.available().is_some() {
+                    row = row.child(
+                        button(("download", n), download_label(item), Op::Download(n), cx)
+                            .h(px(36.))
+                            .px_3()
+                            .bg(rgb(MINT))
+                            .text_color(rgb(0x0c2b36))
+                            .child(icon("arrow-down-to-line", 16.))
                             .child(
-                                button(
-                                    ("remove", n),
-                                    "Odstrániť odkaz z plochy",
-                                    Op::Remove(n),
-                                    cx,
+                                label(
+                                    if item.installed.is_some() {
+                                        "Aktualizovať"
+                                    } else {
+                                        "Nainštalovať"
+                                    },
+                                    14.,
                                 )
-                                .h(px(32.))
-                                .px_2()
-                                .child(icon("minus", 16.))
-                                .child(label("Odstrániť odkaz", 13.)),
+                                .font_semibold(),
                             ),
                     );
+                } else if item.installed.is_some() {
+                    row = row.child(
+                        button(("start", n), "Otvoriť aplikáciu", Op::Open(n), cx)
+                            .h(px(36.))
+                            .px_3()
+                            .border_color(rgba(0xffffff36))
+                            .child(label("Otvoriť", 14.)),
+                    );
                 }
             }
+            contents = contents.child(row);
         }
         v_flex()
             .min_h_0()
@@ -612,27 +556,14 @@ impl Dashboard {
                     .flex_none()
                     .mb(px(if compact { 8. } else { 16. }))
                     .gap_3()
+                    .child(label("Aktualizácie", 22.).font_semibold().flex_1())
                     .child(
-                        label(
-                            if updates {
-                                "Aktualizácie"
-                            } else {
-                                "Pridať aplikáciu"
-                            },
-                            22.,
-                        )
-                        .font_semibold()
-                        .flex_1(),
+                        button("refresh", "Skontrolovať aktualizácie", Op::Check, cx)
+                            .h(px(34.))
+                            .px_3()
+                            .child(icon("refresh-cw", 15.))
+                            .child(label("Skontrolovať", 13.)),
                     )
-                    .when(updates, |d| {
-                        d.child(
-                            button("refresh", "Skontrolovať aktualizácie", Op::Check, cx)
-                                .h(px(34.))
-                                .px_3()
-                                .child(icon("refresh-cw", 15.))
-                                .child(label("Skontrolovať", 13.)),
-                        )
-                    })
                     .child(
                         button("back", "Späť na plochu", Op::Page(Page::Desktop), cx)
                             .size(px(34.))
@@ -641,7 +572,7 @@ impl Dashboard {
             )
             .child(
                 div()
-                    .id(if updates { "update-list" } else { "add-list" })
+                    .id("update-list")
                     .flex_1()
                     .overflow_y_scroll()
                     .child(contents),
@@ -673,6 +604,10 @@ impl Render for Dashboard {
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Cover),
+            )
+            .when(
+                window.viewport_size().height < px(600.) || self.items.len() > 3,
+                |d| d.child(div().absolute().size_full().bg(rgba(0x02152852))),
             )
             .child(self.header(cx));
         if self.page == Page::Desktop {

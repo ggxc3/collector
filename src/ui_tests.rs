@@ -8,13 +8,24 @@ fn sample(
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::Context<Dashboard>,
 ) -> Dashboard {
+    std::fs::write(
+        store.root.join("apps.toml"),
+        "[[app]]\nid='unauthorized'\nname='Extra'\nrepo='org/extra'",
+    )
+    .unwrap();
     let mut dash = Dashboard::load(store, window, cx);
+    assert_eq!(
+        dash.items.len(),
+        catalog::parse(catalog::BUILTINS).unwrap().len() + 1
+    );
     for (n, item) in dash.items.iter_mut().enumerate().skip(1) {
         let version = Version::new(0, if n == 1 { 4 } else { 2 }, 0);
         item.installed = Some(store::Installed {
             version: version.clone(),
             exe: "nonexistent".into(),
             previous: None,
+            bundled: false,
+            updated_at: Some(1797624000),
         });
         item.offer = Some(github::Offer::fixture(version));
     }
@@ -49,7 +60,9 @@ fn desktop_and_update_controls_are_separate(cx: &mut TestAppContext) {
         assert!(window.find(("tile", 1usize)).visible());
         assert!(window.try_find(("badge", 1usize)).is_none());
         view.update(cx, |dashboard, cx| {
+            dashboard.items[0].offer = Some(github::Offer::fixture(Version::new(1, 0, 0)));
             dashboard.items[1].offer = Some(github::Offer::fixture(Version::new(0, 5, 0)));
+            assert_eq!(dashboard.count(), 1);
             cx.notify();
         });
         window.render_frame(cx);
@@ -63,12 +76,10 @@ fn desktop_and_update_controls_are_separate(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.find(("download", 1usize)).visible());
         assert!(window.find(("start", 2usize)).visible());
-        window.click("back", cx);
-        window.render_frame(cx);
-        window.click("add", cx);
-        window.render_frame(cx);
-        assert!(window.find("shortcut").visible());
-        assert!(window.find("import").visible());
+        assert!(window.try_find("add").is_none());
+        assert!(window.try_find(("start", 0usize)).is_none());
+        assert!(window.try_find(("download", 0usize)).is_none());
+        assert!(window.find("self-update").visible());
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(window.find(("tile", 2usize)).visible());
@@ -106,12 +117,14 @@ pub fn render_desktop() {
             .unwrap()
             .into();
         let view = view.unwrap();
-        for page in ["desktop", "offers", "updates", "add"] {
+        for page in ["desktop", "offers", "updates"] {
             cx.update_window(handle, |_, window, cx| {
                 if page == "offers" {
                     view.update(cx, |dashboard, cx| {
                         dashboard.items[1].offer =
                             Some(github::Offer::fixture(Version::new(0, 5, 0)));
+                        dashboard.items[0].offer =
+                            Some(github::Offer::fixture(Version::new(1, 0, 0)));
                         dashboard.items[2].installed = None;
                         cx.notify();
                     });

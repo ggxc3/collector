@@ -1,9 +1,9 @@
 use crate::{
     catalog::{self, AppSpec, SELF_ID},
     github::{Github, Offer},
-    store::{self, Installed, Shortcut, Store, current_version},
+    store::{self, Installed, Store, current_version},
 };
-use anyhow::{Context as _, Result, ensure};
+
 use gpui_kit::{AppContext, Context, FocusHandle, Window};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 pub enum Page {
     Desktop,
     Updates,
-    Add,
 }
 
 #[derive(Clone, Copy)]
@@ -22,9 +21,8 @@ pub enum Op {
     Open(usize),
     Download(usize),
     Rollback(usize),
-    OpenLocal(usize),
-    Remove(usize),
-    Pick(bool),
+    CheckSelf,
+    Restart,
     Dismiss,
 }
 
@@ -59,6 +57,14 @@ impl Item {
         })
     }
 
+    pub fn date_label(&self) -> &'static str {
+        if self.installed.as_ref().is_some_and(|i| i.bundled) {
+            "V balíku od"
+        } else {
+            "Aktualizované"
+        }
+    }
+
     pub fn pending(&self) -> bool {
         self.spec.id == SELF_ID
             && self
@@ -73,28 +79,18 @@ pub struct Dashboard {
     pub focus: FocusHandle,
     pub page: Page,
     pub items: Vec<Item>,
-    pub shortcuts: Vec<Shortcut>,
     pub notice: Option<(String, bool)>,
     pub checked: Option<Instant>,
-    pub refreshing: bool,
-    pub picking: bool,
+    show_self_check: bool,
 }
 
 impl Dashboard {
     pub fn load(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut notice = None;
-        let specs = store.specs().unwrap_or_else(|e| {
-            notice = Some((e.to_string(), true));
-            catalog::parse(catalog::BUILTINS).expect("built-in catalog")
-        });
+        let specs = catalog::parse(catalog::BUILTINS).expect("built-in catalog");
         let items = std::iter::once(AppSpec::collector())
             .chain(specs)
             .map(|s| Item::new(&store, s))
             .collect();
-        let shortcuts = store.shortcuts().unwrap_or_else(|e| {
-            notice = Some((e.to_string(), true));
-            Vec::new()
-        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -102,11 +98,9 @@ impl Dashboard {
             focus,
             page: Page::Desktop,
             items,
-            shortcuts,
-            notice,
+            notice: None,
             checked: None,
-            refreshing: false,
-            picking: false,
+            show_self_check: false,
         }
     }
 
@@ -138,7 +132,7 @@ impl Dashboard {
         dashboard
     }
 
-    pub fn action(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn action(&mut self, op: Op, _window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
         match op {
             Op::Dismiss => {}
@@ -151,7 +145,7 @@ impl Dashboard {
                     self.page = Page::Updates;
                 } else {
                     self.page = Page::Updates;
-                    if !self.refreshing {
+                    if !self.checking() {
                         self.refresh(cx);
                     }
                 }
@@ -177,18 +171,19 @@ impl Dashboard {
                     }
                 }
             }
-            Op::OpenLocal(n) => self.launch(&self.shortcuts[n].exe.clone()),
-            Op::Remove(n) => match self.store.remove_shortcut(&self.shortcuts[n].exe) {
-                Ok(()) => {
-                    self.shortcuts.remove(n);
-                    self.notice = Some((
-                        "Odkaz bol odstránený. Súbory aplikácie zostali v počítači.".into(),
-                        false,
-                    ));
+            Op::CheckSelf => {
+                self.show_self_check = true;
+                self.check_one(0, cx);
+            }
+            Op::Restart => {
+                if self.items.iter().any(|i| i.busy) {
+                    self.notice = Some(("Počkaj na dokončenie inštalácie.".into(), false));
+                } else if let Err(e) = store::restart() {
+                    self.notice = Some((e.to_string(), true));
+                } else {
+                    cx.quit();
                 }
-                Err(e) => self.notice = Some((e.to_string(), true)),
-            },
-            Op::Pick(manifest) => self.pick(manifest, window, cx),
+            }
         }
         cx.notify();
     }
@@ -205,32 +200,13 @@ impl Dashboard {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.refreshing {
+        if self.checking() {
             return;
         }
-        self.refreshing = true;
+        self.checked = Some(Instant::now());
         for index in 0..self.items.len() {
             self.check_one(index, cx);
         }
-        let store = self.store.clone();
-        cx.spawn(async move |this, cx| {
-            let extra = cx
-                .background_spawn(async move {
-                    let text = Github::new()?.catalog()?;
-                    store.cache(&text)?;
-                    store.specs()
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Ok(specs) = extra {
-                    this.append(specs, cx);
-                }
-                this.refreshing = false;
-                this.checked = Some(Instant::now());
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn check_one(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -255,6 +231,17 @@ impl Dashboard {
                     Err(e) => {
                         item.error = Some(e.to_string());
                     }
+                }
+                if index == 0 && this.show_self_check {
+                    this.show_self_check = false;
+                    this.notice = Some(if let Some(e) = &item.error {
+                        (e.clone(), true)
+                    } else if let Some(offer) = item.available() {
+                        let version = &offer.version;
+                        (format!("Collector {version} je k dispozícii. Aktualizáciu spustíš tlačidlom vľavo dole."), false)
+                    } else {
+                        ("Používaš aktuálnu verziu Collectora.".into(), false)
+                    });
                 }
                 cx.notify();
             });
@@ -305,72 +292,14 @@ impl Dashboard {
         .detach();
     }
 
-    fn append(&mut self, specs: Vec<AppSpec>, cx: &mut Context<Self>) {
-        for spec in specs {
-            if !self.items.iter().any(|i| i.spec.id == spec.id) {
-                self.items.push(Item::new(&self.store, spec));
-                self.check_one(self.items.len() - 1, cx);
-            }
-        }
-    }
-
-    fn pick(&mut self, manifest: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picking {
-            return;
-        }
-        self.picking = true;
-        let dialog = rfd::AsyncFileDialog::new().set_parent(window);
-        let dialog = if manifest {
-            dialog
-                .add_filter("Katalóg", &["toml"])
-                .set_title("Pridať z katalógu")
-        } else if cfg!(windows) {
-            dialog
-                .add_filter("Aplikácia", &["exe"])
-                .set_title("Vyber aplikáciu")
-        } else {
-            dialog.set_title("Vyber aplikáciu alebo spustiteľný súbor")
-        };
-        let picked = dialog.pick_file();
-        cx.spawn(async move |this, cx| {
-            let selection = picked.await;
-            let _ = this.update(cx, |this, cx| {
-                this.picking = false;
-                if let Some(file) = selection {
-                    if let Err(e) = this.add(file.path(), manifest, cx) {
-                        this.notice = Some((e.to_string(), true));
-                    } else {
-                        this.page = Page::Desktop;
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn add(&mut self, path: &Path, manifest: bool, cx: &mut Context<Self>) -> Result<()> {
-        if manifest {
-            ensure!(
-                path.metadata()?.len() < 128 * 1024,
-                "Katalóg je príliš veľký."
-            );
-            let text = std::fs::read_to_string(path).context("Katalóg sa nedá načítať.")?;
-            let specs = self.store.import(&text)?;
-            self.append(specs, cx);
-        } else {
-            self.shortcuts.push(self.store.add_shortcut(path)?);
-        }
-        Ok(())
-    }
-
     pub fn checking(&self) -> bool {
-        self.refreshing || self.items.iter().any(|item| item.checking)
+        self.items.iter().any(|item| item.checking)
     }
 
     pub fn count(&self) -> usize {
         self.items
             .iter()
+            .skip(1)
             .filter(|i| i.installed.is_some() && i.available().is_some())
             .count()
     }

@@ -132,7 +132,10 @@ impl AppSpec {
         Self {
             id: SELF_ID.into(),
             name: "Collector".into(),
-            repo: SELF_REPO.into(),
+            repo: option_env!("COLLECTOR_RELEASE_REPO")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(SELF_REPO)
+                .into(),
             description: "Pracovná plocha".into(),
             key: Some("bbc13af7523c14bfbb4391109855110a680e07a16f3dba42d7a734d7680edeb5".into()),
             windows: Some(Package {

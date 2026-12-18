@@ -1,5 +1,5 @@
 //! Release checks only read metadata. Downloading requires an explicit UI action.
-use crate::catalog::{AppSpec, SELF_ID, SELF_REPO};
+use crate::catalog::{AppSpec, SELF_REPO};
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::blocking::Client;
@@ -151,18 +151,8 @@ impl Github {
         })
     }
 
-    pub fn catalog(&self) -> Result<String> {
-        let data = self.get(
-            SELF_REPO,
-            "contents/apps.toml?ref=main",
-            "application/vnd.github.raw+json",
-            128 * 1024,
-        )?;
-        Ok(String::from_utf8(data)?)
-    }
-
     pub fn check(&self, spec: &AppSpec) -> Result<Option<Offer>> {
-        let private = spec.id == SELF_ID;
+        let private = spec.repo == SELF_REPO;
         let endpoint = if private {
             "releases?per_page=20"
         } else {
@@ -319,6 +309,12 @@ impl Offer {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    #[ignore = "Uses a local account with read access to the private Collector releases"]
+    fn private_release_check() {
+        Github::new().unwrap().check(&AppSpec::collector()).unwrap();
+    }
 
     #[test]
     fn signatures_bind_bytes_version_and_platform() {

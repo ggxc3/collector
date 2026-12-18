@@ -28,6 +28,11 @@ fn main() {
     if std::env::args_os().any(|a| a == "--preview") {
         return ui_tests::render_desktop();
     }
+    if let Ok(expected) = std::env::var("COLLECTOR_EXPECTED")
+        && expected != env!("CARGO_PKG_VERSION")
+    {
+        return;
+    }
     let store = match Store::new() {
         Ok(store) => store,
         Err(e) => return error(e.to_string()),
@@ -55,12 +60,15 @@ fn main() {
                 app_id: Some("sk.ggxc3.collector".into()),
                 ..Default::default()
             };
+            let startup = store.clone();
             let task = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| Dashboard::new(store, window, cx))
             });
             cx.spawn(async move |cx| {
-                if let Err(e) = task.await {
-                    error(format!("Nepodarilo sa otvoriť okno.\n{e:#}"));
+                if let Err(e) = task.await.and_then(|_| startup.confirm_window()) {
+                    if std::env::var_os("COLLECTOR_LAUNCH").is_none() {
+                        error(format!("Nepodarilo sa otvoriť okno.\n{e:#}"));
+                    }
                     cx.update(|cx| cx.quit());
                 }
             })

@@ -1,4 +1,4 @@
-use crate::catalog::{self, AppSpec, Package, SELF_ID, safe_relative};
+use crate::catalog::{AppSpec, Package, SELF_ID, safe_relative};
 use crate::github::{Github, Offer};
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
@@ -22,6 +22,8 @@ pub struct Installed {
     pub version: Version,
     pub exe: PathBuf,
     pub previous: Option<Version>,
+    pub updated_at: Option<i64>,
+    pub bundled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,6 +31,8 @@ struct Build {
     version: Version,
     folder: String,
     hash: String,
+    #[serde(default)]
+    updated_at: Option<i64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -121,75 +125,32 @@ impl Store {
         self.root.join("installed").join(&spec.id)
     }
 
-    pub fn specs(&self) -> Result<Vec<AppSpec>> {
-        let mut specs = catalog::parse(catalog::BUILTINS)?;
-        let mut append = |path: &Path| -> Result<()> {
-            let input = fs::read_to_string(path)?;
-            for spec in catalog::parse(&input)? {
-                if !specs.iter().any(|a| a.id == spec.id) {
-                    ensure!(specs.len() < 64, "Priveľa aplikácií.");
-                    specs.push(spec);
-                }
-            }
-            Ok(())
-        };
-        let local = self.root.join("apps.toml");
-        if local.is_file() {
-            append(&local)?;
-        }
-        let cached = self.root.join("catalog-cache.toml");
-        if cached.is_file() {
-            append(&cached)?;
-        }
-        Ok(specs)
-    }
-
-    pub fn cache(&self, text: &str) -> Result<()> {
-        catalog::parse(text)?;
-        atomic_write(&self.root.join("catalog-cache.toml"), text.as_bytes())
-    }
-
-    pub fn import(&self, text: &str) -> Result<Vec<AppSpec>> {
-        let _lock = lock(&self.root)?;
-        let added = catalog::parse(text)?;
-        let current = self.specs()?;
-        ensure!(current.len() + added.len() <= 64, "Priveľa aplikácií.");
-        for spec in &added {
-            ensure!(
-                !current.iter().any(|other| other.id == spec.id),
-                "Aplikácia {} je už na ploche.",
-                spec.name
-            );
-        }
-        let path = self.root.join("apps.toml");
-        let mut merged = if path.exists() {
-            fs::read_to_string(&path)?
-        } else {
-            String::new()
-        };
-        merged.push('\n');
-        merged.push_str(text);
-        catalog::parse(&merged)?;
-        atomic_write(&path, merged.as_bytes())?;
-        Ok(added)
-    }
-
     fn bundled(&self, spec: &AppSpec) -> Option<Installed> {
         if spec.id == SELF_ID {
             return Some(Installed {
+                bundled: true,
                 version: std::env::var("COLLECTOR_BASE_VERSION")
                     .ok()
                     .and_then(|v| Version::parse(&v).ok())
                     .unwrap_or_else(current_version),
                 exe: std::env::current_exe().ok()?,
                 previous: None,
+                updated_at: None,
             });
         }
         let dir = self.tools.join(&spec.id);
         let version =
             Version::parse(fs::read_to_string(dir.join("version.txt")).ok()?.trim()).ok()?;
         let exe = dir.join(spec.package().ok()?.bin);
+        let updated_at = fs::metadata(dir.join("version.txt"))
+            .ok()?
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
         exe.is_file().then_some(Installed {
+            bundled: true,
+            updated_at,
             version,
             exe,
             previous: None,
@@ -215,7 +176,9 @@ impl Store {
                 .filter(|v| v < &build.version)
         });
         Ok(Some(Installed {
+            bundled: false,
             version: build.version,
+            updated_at: build.updated_at,
             exe,
             previous,
         }))
@@ -241,7 +204,9 @@ impl Store {
         unpack(bytes, &stage, &package)?;
         let exe = stage.path().join(&package.bin);
         let hash = executable_hash(&exe)?;
+        let updated_at = Some(jiff::Timestamp::now().as_second());
         let build = Build {
+            updated_at,
             version: version.clone(),
             folder: stage
                 .path()
@@ -258,9 +223,11 @@ impl Store {
         atomic_write(&dir.join("active.json"), &serde_json::to_vec(&updated)?)?;
         let _ = stage.keep();
         Ok(Installed {
+            bundled: false,
             version: version.clone(),
             exe,
             previous: previous.map(|p| p.version),
+            updated_at,
         })
     }
 
@@ -285,27 +252,94 @@ impl Store {
         self.installed(spec)
     }
 
-    /// The original portable program doubles as a launcher on Windows and macOS.
+    /// Keep the portable launcher usable even if an updated executable fails at startup.
     pub fn start_update(&self) -> Result<bool> {
+        if std::env::var_os("COLLECTOR_LAUNCH").is_some() {
+            return Ok(false);
+        }
         let spec = AppSpec::collector();
         let dir = self.dir(&spec);
-        let Some(build) = read_state(&dir)?.current else {
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        let _lock = lock(&dir)?;
+        let state = read_state(&dir)?;
+        let Some(build) = state.current else {
             return Ok(false);
         };
         if build.version <= current_version() {
             return Ok(false);
         }
-        let exe = build.executable(&dir, &spec.package()?)?;
+        if let Err(e) = self.start_build(&dir, &spec, &build) {
+            let fallback = State {
+                current: state.previous,
+                previous: None,
+            };
+            atomic_write(&dir.join("active.json"), &serde_json::to_vec(&fallback)?)?;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    fn start_build(&self, dir: &Path, spec: &AppSpec, build: &Build) -> Result<()> {
+        let exe = build.executable(dir, &spec.package()?)?;
         ensure!(
             executable_hash(&exe)? == build.hash,
             "Aktualizácia Collectora je poškodená."
         );
-        let mut cmd = Command::new(&exe);
-        cmd.env("COLLECTOR_TOOLS", &self.tools)
-            .env("COLLECTOR_BASE_VERSION", current_version().to_string());
-        cmd.spawn().context("Nová verzia sa nedá spustiť.")?;
-        Ok(true)
+        let launch = tempfile::Builder::new().prefix("launch-").tempdir_in(dir)?;
+        let ready = launch.path().join("ready");
+        let mut child = Command::new(&exe)
+            .env("COLLECTOR_HOME", &self.root)
+            .env("COLLECTOR_TOOLS", &self.tools)
+            .env("COLLECTOR_BASE_EXE", std::env::current_exe()?)
+            .env("COLLECTOR_BASE_VERSION", current_version().to_string())
+            .env("COLLECTOR_LAUNCH", launch.path().file_name().unwrap())
+            .env("COLLECTOR_EXPECTED", build.version.to_string())
+            .spawn()
+            .context("Nová verzia sa nedá spustiť.")?;
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if ready.is_file() {
+                return Ok(());
+            }
+            if child.try_wait()?.is_some() {
+                bail!("Nová verzia sa zatvorila pred otvorením okna.");
+            }
+            if std::time::Instant::now() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Nová verzia neotvorila okno včas.");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
+
+    pub fn confirm_window(&self) -> Result<()> {
+        if let Ok(launch) = std::env::var("COLLECTOR_LAUNCH") {
+            ensure!(
+                launch.starts_with("launch-") && safe_relative(&launch) && !launch.contains('/'),
+                "Neplatné potvrdenie."
+            );
+            let dir = self.dir(&AppSpec::collector());
+            File::create_new(dir.join(launch).join("ready"))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn restart() -> Result<()> {
+    let base = std::env::var_os("COLLECTOR_BASE_EXE")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_exe()?);
+    Command::new(base)
+        .env_remove("COLLECTOR_BASE_EXE")
+        .env_remove("COLLECTOR_BASE_VERSION")
+        .env_remove("COLLECTOR_LAUNCH")
+        .env_remove("COLLECTOR_EXPECTED")
+        .spawn()
+        .context("Collector sa nepodarilo reštartovať.")?;
+    Ok(())
 }
 
 pub fn launch(exe: &Path) -> Result<Child> {
@@ -315,6 +349,10 @@ pub fn launch(exe: &Path) -> Result<Child> {
     );
     let mut cmd = Command::new(exe);
     cmd.current_dir(exe.parent().unwrap())
+        .env_remove("COLLECTOR_LAUNCH")
+        .env_remove("COLLECTOR_EXPECTED")
+        .env_remove("COLLECTOR_BASE_EXE")
+        .env_remove("COLLECTOR_BASE_VERSION")
         .env_remove("COLLECTOR_GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
@@ -376,102 +414,10 @@ fn extract_zip(bytes: &[u8], root: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Shortcut {
-    pub name: String,
-    pub exe: PathBuf,
-}
-
-impl Store {
-    pub fn shortcuts(&self) -> Result<Vec<Shortcut>> {
-        let path = self.root.join("shortcuts.json");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
-    }
-
-    pub fn add_shortcut(&self, path: &Path) -> Result<Shortcut> {
-        let _lock = lock(&self.root)?;
-        let mut list = self.shortcuts()?;
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .context("Neplatný názov.")?
-            .to_owned();
-        let exe = resolve_exe(path)?;
-        ensure!(
-            exe != std::env::current_exe()?,
-            "Collector je už na ploche."
-        );
-        ensure!(
-            !list.iter().any(|a| a.exe == exe),
-            "Aplikácia je už na ploche."
-        );
-        let app = Shortcut { name, exe };
-        list.push(app.clone());
-        atomic_write(
-            &self.root.join("shortcuts.json"),
-            &serde_json::to_vec(&list)?,
-        )?;
-        Ok(app)
-    }
-
-    pub fn remove_shortcut(&self, exe: &Path) -> Result<()> {
-        let _lock = lock(&self.root)?;
-        let mut list = self.shortcuts()?;
-        list.retain(|a| a.exe != exe);
-        atomic_write(
-            &self.root.join("shortcuts.json"),
-            &serde_json::to_vec(&list)?,
-        )
-    }
-}
-
-fn resolve_exe(path: &Path) -> Result<PathBuf> {
-    #[cfg(not(target_os = "macos"))]
-    let exe = path.to_owned();
-    #[cfg(target_os = "macos")]
-    let exe = if path.is_dir() && path.extension().is_some_and(|ext| ext == "app") {
-        let result = Command::new("/usr/bin/plutil")
-            .args(["-extract", "CFBundleExecutable", "raw", "-o", "-"])
-            .arg(path.join("Contents/Info.plist"))
-            .output()?;
-        let raw = String::from_utf8(result.stdout)?;
-        let name = raw.trim();
-        ensure!(
-            result.status.success() && safe_relative(name) && !name.contains('/'),
-            "Neplatná aplikácia pre macOS."
-        );
-        path.join("Contents/MacOS").join(name)
-    } else {
-        path.to_owned()
-    };
-    ensure!(
-        exe.is_absolute() && exe.is_file(),
-        "Vyber spustiteľnú aplikáciu."
-    );
-    #[cfg(windows)]
-    ensure!(
-        exe.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("exe")),
-        "Vyber súbor EXE."
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            exe.metadata()?.permissions().mode() & 0o111 != 0,
-            "Súbor nie je spustiteľný."
-        );
-    }
-    Ok(exe)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::BUILTINS;
+    use crate::catalog::{self, BUILTINS};
     use zip::write::SimpleFileOptions;
 
     pub fn store(tmp: &TempDir) -> Store {
@@ -486,6 +432,26 @@ mod tests {
         zip.start_file(name, SimpleFileOptions::default()).unwrap();
         zip.write_all(data).unwrap();
         zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn bundled_timestamp_matches_packaged_version_file() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let spec = catalog::parse(BUILTINS).unwrap().remove(0);
+        let Ok(package) = spec.package() else { return };
+        let dir = store.tools.join(&spec.id);
+        let path = dir.join(package.bin);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"tool").unwrap();
+        let stamp = File::create(dir.join("version.txt")).unwrap();
+        (&stamp).write_all(b"1.0.0").unwrap();
+        stamp
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000))
+            .unwrap();
+        drop(stamp);
+        let app = store.installed(&spec).unwrap().unwrap();
+        assert_eq!(app.updated_at, Some(1700000000));
     }
 
     #[test]
@@ -505,16 +471,43 @@ mod tests {
     }
 
     #[test]
+    fn corrupted_self_update_restores_the_original() {
+        let tmp = TempDir::new().unwrap();
+        let store = store(&tmp);
+        let spec = AppSpec::collector();
+        let Ok(package) = spec.package() else { return };
+        let version = Version::new(current_version().major + 1, 0, 0);
+        let data = if package.asset.ends_with(".zip") {
+            zip(&package.bin, b"original")
+        } else {
+            b"MZoriginal".to_vec()
+        };
+        let app = store.activate(&spec, &version, &data).unwrap();
+        fs::write(&app.exe, b"corrupt").unwrap();
+        assert!(store.start_update().is_err());
+        assert_eq!(
+            store.installed(&spec).unwrap().unwrap().version,
+            current_version()
+        );
+        assert!(!store.start_update().unwrap());
+    }
+
+    #[test]
     fn update_is_isolated_and_reversible() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
-        let mut specs = store.specs().unwrap();
+        let mut specs = catalog::parse(BUILTINS).unwrap();
         let app = specs.remove(0);
         let Ok(package) = app.package() else { return };
         let data = zip(&package.bin, b"first");
         let a = Version::new(0, 9, 0);
         let b = Version::new(0, 10, 0);
         let first = store.activate(&app, &a, &data).unwrap();
+        assert!(first.updated_at.is_some());
+        assert_eq!(
+            store.installed(&app).unwrap().unwrap().updated_at,
+            first.updated_at
+        );
         assert!(store.activate(&app, &b, b"incomplete").is_err());
         assert!(store.activate(&app, &b, &zip("other", b"bad")).is_err());
         assert_eq!(store.installed(&app).unwrap().unwrap().exe, first.exe);
@@ -530,26 +523,12 @@ mod tests {
     }
 
     #[test]
-    fn import_is_persistent_and_cannot_replace_builtins() {
-        let temp = TempDir::new().unwrap();
-        let store = store(&temp);
-        let text = "[[app]]\nid='extra'\nname='Extra'\nrepo='org/extra'";
-        store.import(text).unwrap();
-        assert!(store.import(text).is_err());
-        assert!(store.import(BUILTINS).is_err());
-        assert_eq!(store.specs().unwrap().last().unwrap().id, "extra");
-        assert!(store.cache("abc").is_err());
-        store.cache(&text.replace("extra", "remote")).unwrap();
-        assert_eq!(store.specs().unwrap().last().unwrap().id, "remote");
-    }
-
-    #[test]
     #[ignore = "Network smoke test for GitHub metadata, package verification and isolated installation"]
     fn github_download() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
         let github = Github::new().unwrap();
-        for spec in store.specs().unwrap() {
+        for spec in catalog::parse(BUILTINS).unwrap() {
             if let Some(offer) = github.check(&spec).unwrap() {
                 let installed = store.install(&spec, &offer).unwrap();
                 assert!(installed.exe.is_file());
