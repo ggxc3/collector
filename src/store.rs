@@ -157,24 +157,31 @@ impl Store {
         })
     }
 
-    pub fn installed(&self, spec: &AppSpec) -> Result<Option<Installed>> {
-        let dir = self.dir(spec);
-        let state = read_state(&dir)?;
-        let Some(build) = state.current else {
-            return Ok(self.bundled(spec));
-        };
-        let exe = build.executable(&dir, &spec.package()?)?;
-        if !exe.is_file() {
-            if let Some(bundled) = self.bundled(spec) {
-                return Ok(Some(bundled));
-            }
-            return Ok(None);
+    // A newer portable bundle may be opened with an existing user profile.
+    // Never let an older pointer shadow that bundle or advertise a bogus restart.
+    fn versions(&self, spec: &AppSpec) -> Result<(State, Option<Installed>)> {
+        let bundled = self.bundled(spec);
+        let mut state = read_state(&self.dir(spec))?;
+        if let Some(base) = &bundled {
+            state.current = state.current.filter(|v| v.version > base.version);
+            state.previous = state.previous.filter(|v| v.version > base.version);
         }
-        let previous = state.previous.map(|b| b.version).or_else(|| {
-            self.bundled(spec)
-                .map(|a| a.version)
-                .filter(|v| v < &build.version)
-        });
+        Ok((state, bundled))
+    }
+
+    pub fn installed(&self, spec: &AppSpec) -> Result<Option<Installed>> {
+        let (state, bundled) = self.versions(spec)?;
+        let Some(build) = state.current else {
+            return Ok(bundled);
+        };
+        let exe = build.executable(&self.dir(spec), &spec.package()?)?;
+        if !exe.is_file() {
+            return Ok(bundled);
+        }
+        let previous = state
+            .previous
+            .map(|b| b.version)
+            .or_else(|| bundled.map(|a| a.version));
         Ok(Some(Installed {
             bundled: false,
             version: build.version,
@@ -218,7 +225,9 @@ impl Store {
         };
         let updated = State {
             current: Some(build),
-            previous: state.current,
+            previous: state
+                .current
+                .filter(|_| previous.as_ref().is_some_and(|p| !p.bundled)),
         };
         atomic_write(&dir.join("active.json"), &serde_json::to_vec(&updated)?)?;
         let _ = stage.keep();
@@ -234,7 +243,7 @@ impl Store {
     pub fn rollback(&self, spec: &AppSpec) -> Result<Option<Installed>> {
         let dir = self.dir(spec);
         let _lock = lock(&dir)?;
-        let state = read_state(&dir)?;
+        let (state, bundled) = self.versions(spec)?;
         if let Some(old) = &state.previous {
             let exe = old.executable(&dir, &spec.package()?)?;
             ensure!(
@@ -242,7 +251,7 @@ impl Store {
                 "Predchádzajúca verzia je poškodená."
             );
         } else {
-            ensure!(self.bundled(spec).is_some(), "Chýba predchádzajúca verzia.");
+            ensure!(bundled.is_some(), "Chýba predchádzajúca verzia.");
         }
         let updated = State {
             current: state.previous,
@@ -452,6 +461,30 @@ mod tests {
         drop(stamp);
         let app = store.installed(&spec).unwrap().unwrap();
         assert_eq!(app.updated_at, Some(1700000000));
+    }
+
+    #[test]
+    fn newer_bundle_supersedes_download_and_becomes_rollback_target() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let spec = catalog::parse(BUILTINS).unwrap().remove(0);
+        let Ok(package) = spec.package() else { return };
+        let file = |n| zip(&package.bin, &[n]);
+        let first = store
+            .activate(&spec, &Version::new(1, 0, 0), &file(1))
+            .unwrap();
+        let dir = store.tools.join(&spec.id);
+        let path = dir.join(package.bin.clone());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"bundled").unwrap();
+        fs::write(dir.join("version.txt"), "2.0.0").unwrap();
+        assert_eq!(store.installed(&spec).unwrap().unwrap().exe, path);
+        let latest = store
+            .activate(&spec, &Version::new(3, 0, 0), &file(3))
+            .unwrap();
+        assert_eq!(latest.previous, Some(Version::new(2, 0, 0)));
+        assert_eq!(store.rollback(&spec).unwrap().unwrap().exe, path);
+        assert!(first.exe.exists());
     }
 
     #[test]

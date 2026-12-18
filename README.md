@@ -62,4 +62,8 @@ Vyžaduje sa Xcode s Metal na Macu alebo Visual Studio Build Tools a Windows SDK
 
 Vo Windows zostav `cargo build --release --locked`. Na Macu spusti `bash scripts/package-macos.sh` pre `target/release/Collector.app` a ZIP v `target/dist`. Voliteľne odovzdaj skriptu ako argumenty už zostavené balíky `100mscript.app` a `XmlToCsv.app` na prvé spustenie bez internetu. Pre vývoj možno cestu k priečinku Tools nastaviť v `COLLECTOR_TOOLS`.
 
+Na prvú inštaláciu bez internetu spusti v súkromnom GitHub Actions [Offline bundle](.github/workflows/offline.yml) a vyber platformu. Stiahni výsledný ZIP z časti Artifacts. Vo Windows rozbaľ celý obsah a nechaj priečinok `Tools` vedľa `Collector.exe`. Na Macu otvor `Collector.app`. Zostavenie obsahuje 100mscript s filtrami a XML → CSV. Vytvorí iba balík na stiahnutie pre ľudí s prístupom k repozitáru. Nezvyšuje verziu ani nevydáva release.
+
+Pre offline balík sú zdrojové verzie oboch nástrojov určené hodnotami `ref` v tomto workflow. Zmeň ich, ak chceš do nového ZIP-u pribaliť novšie verzie. Bežné aktualizácie aj pridávanie ďalších ikon cez `apps.toml` fungujú nezávisle od offline balíka.
+
 GitHub Actions → **Release (semver)** na vetve main otestuje obe platformy, zvýši verziu, podpíše výsledky a vytvorí súkromné vydanie. Podpis aktualizácií je samostatný. Balík pre Mac má lokálny podpis bez notarizácie a EXE nemá podpis Authenticode.

@@ -1,0 +1,62 @@
+name: Offline bundle
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platforma balíka s predinštalovanými nástrojmi
+        type: choice
+        required: true
+        options: [windows-2022, macos-latest]
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ inputs.platform }}
+    timeout-minutes: 75
+    env:
+      COLLECTOR_RELEASE_REPO: ${{ vars.COLLECTOR_RELEASE_REPO }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Only the optional offline starter tools need a pinned source revision.
+      - uses: actions/checkout@v4
+        with:
+          repository: ggxc3/100mscript
+          ref: ae278db73b0d5d549a279d2b17ba4eec149a443f
+          path: inputs/100mscript
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ggxc3/xmltocsv
+          ref: 3931e69360676e089f3c0409dffb8ba74ee1a151
+          path: inputs/xmltocsv
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows desktop and offline tools
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked -p collector
+          cargo build --release --locked --manifest-path inputs/100mscript/Cargo.toml --bin 100mscript --target-dir target
+          cargo build --release --locked --manifest-path inputs/xmltocsv/Cargo.toml -p xmltocsv --target-dir target
+          python scripts/package-windows.py inputs/100mscript inputs/xmltocsv
+      - name: Build macOS desktop and offline tools
+        if: runner.os == 'macOS'
+        run: |
+          bash inputs/100mscript/scripts/package-macos.sh
+          bash inputs/xmltocsv/scripts/package-macos.sh
+          bash scripts/package-macos.sh inputs/100mscript/target/release/100mscript.app inputs/xmltocsv/target/release/XmlToCsv.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Collector-offline-${{ runner.os }}
+          path: target/dist/Collector_*.zip
+          if-no-files-found: error
+          compression-level: 0
