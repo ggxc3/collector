@@ -19,7 +19,7 @@ sk.ggxc3.collector\
   installed\        aktualizácie a staršie verzie stiahnuté na porovnanie
 ```
 
-Pri ďalšom spustení ten istý odkaz otvorí aktualizovanú verziu. Staršiu verziu si Collector ponecháva kvôli návratu späť. Program odinštaluješ cez Nastavenia → Aplikácie. Stiahnuté verzie v `installed` ostanú zachované aj pre prenosnú kópiu na rovnakom účte.
+Pri ďalšom spustení ten istý odkaz otvorí aktualizovanú verziu. Predchádzajúcu verziu si môžeš vybrať iba pri nástrojoch na ploche. Program odinštaluješ cez Nastavenia → Aplikácie. Stiahnuté verzie v `installed` ostanú zachované aj pre prenosnú kópiu na rovnakom účte.
 
 **Windows bez inštalácie.** Rozbaľ ZIP napríklad do `C:\Collector`. Spúšťaj `C:\Collector\Collector.exe`. Ponechaj pri ňom priečinok `Tools`. Samotný ZIP môžeš vymazať. Aktualizácie sa ukladajú do rovnakého používateľského priečinka `installed` ako pri inštalátore. Rozbalený priečinok je potrebný aj po aktualizácii.
 
@@ -27,11 +27,11 @@ Pri ďalšom spustení ten istý odkaz otvorí aktualizovanú verziu. Staršiu v
 
 - **Kliknutie na ikonu** otvorí lokálnu aplikáciu aj bez internetu. Zelená šípka pri ikone aktualizuje iba danú aplikáciu. Oblak stiahne chýbajúcu aplikáciu.
 - **Aktualizácie** zobrazia verzie, veľkosť a prípadnú chybu. Kontrola prebehne pri štarte, každé tri hodiny alebo cez F5. Samotné balíky sa sťahujú až po kliknutí.
-- **Aktualizovať Collector** je vľavo dole. Keď je dostupná nová verzia, kliknutie stiahne overený balík. Tlačidlom **Reštartovať Collector** ho otvoríš.
+- **Aktualizovať Collector** je vľavo dole vedľa čísla verzie. Collector ponúka iba novšie vydania. Kliknutím stiahneš overený balík a tlačidlom **Reštartovať Collector** ho otvoríš.
 - Vedľa názvu nástroja vidíš jeho verziu. Pod ním sa každú minútu obnovuje údaj ako „pred 12 minútami“, „pred 3 hodinami“ alebo „pred 2 dňami“. Prejdi myšou nad ikonu a uvidíš presný miestny čas. Pri pribalenom nástroji ide o čas pribalenia, pri stiahnutom o čas inštalácie aktívnej verzie. Samotná kontrola verzií tento údaj nemení.
 - **Esc** ťa vráti o krok späť. Klávesom Tab vyberieš ovládací prvok a Enter ho aktivuje.
 
-## Ako porovnať dve verzie
+## Ako porovnať dve verzie nástroja
 
 Na ploche klikni na **číslo verzie** vedľa názvu aplikácie alebo v časti **Aktualizácie** klikni na **Verzie**. Zelená značka **Aktívna** ukazuje, čo sa spustí z plochy.
 
@@ -81,7 +81,9 @@ Každý nový balík musí obsahovať SHA-256 v [metadátach GitHubu](https://do
 2. Verejný kľúč z výstupu zapíš do `key` daného záznamu. Kľúče pre vstavané aplikácie už sú nastavené.
 3. Vydanie podpíš na Linuxe podľa [workflow](.github/workflows/release.yml) skriptom [sign.sh](scripts/sign.sh). Ku každému balíku prilož `.sig` s podpisom výstupu `shasum -a 256` pre samotný názov balíka.
 
-Každá verzia sa rozbalí do vlastného priečinka. Až po kontrole balíka a spustiteľného súboru Collector atomicky zmení aktívnu verziu. Rozbehnutá aplikácia môže dokončiť prácu. Pred prepnutím alebo jednorazovým otvorením stiahnutej verzie sa opäť skontroluje odtlačok jej spustiteľného súboru. Pre samotný Collector slúži na prepnutie medzi miestnymi verziami šípka vedľa čísla verzie vľavo dole. Pôvodný Collector pri štarte počká na potvrdenie, že nová verzia otvorila okno. Pri chybe obnoví predchádzajúci výber a ponúkne pôvodnú aplikáciu. Prepínač `--original` preskočí spustenie aktualizovanej verzie.
+Každá verzia sa rozbalí do vlastného priečinka. Až po kontrole balíka a spustiteľného súboru Collector atomicky zmení aktívnu verziu. Rozbehnutá aplikácia môže dokončiť prácu. Pred prepnutím alebo jednorazovým otvorením stiahnutej verzie sa opäť skontroluje odtlačok jej spustiteľného súboru.
+
+Samotný Collector sa aktualizuje iba na vyššiu verziu. Spúšťač počká na potvrdenie, že nové vydanie otvorilo okno. Ak sa prvé spustenie nepodarí, zostane dostupná funkčná verzia. Po úspešnom otvorení okna sa záznam na obnovu odstráni. Výber verzií nástrojov ostane zachovaný.
 
 ## Vývoj a vydanie
 

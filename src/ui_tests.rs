@@ -94,6 +94,80 @@ fn desktop_and_update_controls_are_separate(cx: &mut TestAppContext) {
 
 #[cfg(test)]
 #[gpui_kit::test]
+fn collector_footer_only_allows_forward_updates_even_with_a_legacy_choice(cx: &mut TestAppContext) {
+    use dashboard::{History, Op, Page, Work};
+    let temp = tempfile::tempdir().unwrap();
+    let db = Store {
+        root: temp.path().into(),
+        tools: temp.path().join("tools"),
+    };
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(680.), px(470.)), |window, cx| {
+            let entity = cx.new(|cx| sample(db, window, cx));
+            view = Some(entity.clone());
+            Root::new(entity, window, cx)
+        })
+        .into();
+    let view = view.unwrap();
+    let running = store::current_version();
+    let older = Version::new(0, 0, 1);
+    let newer = Version::new(running.major + 1, 0, 0);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |dashboard, cx| {
+            let item = &mut dashboard.items[0];
+            item.installed.as_mut().unwrap().other = Some(older.clone());
+            item.offer = Some(github::Offer::fixture(newer.clone()));
+            assert!(item.available().is_some());
+            assert!(!item.pending());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("self-update").visible());
+        assert!(window.try_find("self-rollback").is_none());
+        view.update(cx, |dashboard, cx| {
+            for op in [
+                Op::Page(Page::Versions(0)),
+                Op::FindPrevious(0),
+                Op::Run(0, Work::Switch),
+                Op::Run(0, Work::OpenOnce),
+                Op::Run(0, Work::FetchPrevious),
+            ] {
+                dashboard.action(op, window, cx);
+                assert!(matches!(dashboard.page, Page::Desktop));
+                assert!(matches!(dashboard.items[0].history, History::Unknown));
+                assert!(dashboard.items[0].busy.is_none());
+            }
+            let item = &mut dashboard.items[0];
+            item.installed.as_mut().unwrap().version = older;
+            item.offer = Some(github::Offer::fixture(running.clone()));
+            assert!(!item.pending());
+            assert!(item.available().is_none());
+            item.installed.as_mut().unwrap().version = newer.clone();
+            item.installed.as_mut().unwrap().other = Some(running);
+            item.offer = Some(github::Offer::fixture(newer));
+            assert!(item.pending());
+            assert!(item.available().is_none());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("self-update").visible());
+        assert!(window.try_find("self-rollback").is_none());
+        window.click("updates", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("versions", 0usize)).is_none());
+        assert!(window.find(("versions", 1usize)).visible());
+        assert!(window.find(("versions", 2usize)).visible());
+        assert!(window.try_find("self-rollback").is_none());
+    })
+    .unwrap();
+    assert!(!temp.path().join("installed").exists());
+}
+
+#[cfg(test)]
+#[gpui_kit::test]
 fn compact_grid_and_update_sheet_scroll_independently(cx: &mut TestAppContext) {
     use gpui_kit::{ScrollDelta, point};
     let tmp = tempfile::tempdir().unwrap();

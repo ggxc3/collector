@@ -40,7 +40,7 @@ fn button(
     let name = name.into();
     let primary = matches!(
         op,
-        Op::Run(_, Work::Update | Work::FetchPrevious) | Op::Run(1.., Work::Switch) | Op::Restart
+        Op::Run(_, Work::Update | Work::FetchPrevious | Work::Switch) | Op::Restart
     );
     h_flex()
         .id(id)
@@ -636,7 +636,7 @@ impl Dashboard {
             )
         };
         let highlight = me.pending() || me.available().is_some();
-        let mut footer = h_flex()
+        let footer = h_flex()
             .flex_none()
             .h(px(52.))
             .px_5()
@@ -660,30 +660,6 @@ impl Dashboard {
                     .child(label(action, 13.).font_semibold()),
             )
             .child(label(format!("v{}", current_version()), 12.).text_color(rgb(MUTED)));
-        if let Some(prior) = me
-            .installed
-            .as_ref()
-            .and_then(|i| i.other.as_ref())
-            .filter(|_| me.busy.is_none())
-        {
-            footer = footer.child(
-                button(
-                    "self-rollback",
-                    format!("Prepnúť na Collector v{prior}"),
-                    Op::Run(0, Work::Switch),
-                    cx,
-                )
-                .size(px(32.))
-                .child(icon(
-                    if me.using_previous() {
-                        "rotate-cw"
-                    } else {
-                        "rotate-ccw"
-                    },
-                    16.,
-                )),
-            );
-        }
         footer.child(div().flex_1()).child(
             button(
                 "status",

@@ -58,6 +58,27 @@ struct State {
     selected_older: Option<Version>,
 }
 
+impl State {
+    fn save(&self, dir: &Path) -> Result<()> {
+        atomic_write(&dir.join("active.json"), &serde_json::to_vec(self)?)
+    }
+
+    // Collector 0.1.3 could store the newer download on the other side of a
+    // manual selection, even with current == None for the bundled launcher.
+    fn for_collector(mut self) -> Self {
+        if self.selected_older.take().is_some()
+            && self.previous.as_ref().is_some_and(|other| {
+                self.current
+                    .as_ref()
+                    .is_none_or(|current| other.version > current.version)
+            })
+        {
+            std::mem::swap(&mut self.current, &mut self.previous);
+        }
+        self
+    }
+}
+
 struct Local {
     app: Installed,
     record: Option<Build>,
@@ -115,7 +136,7 @@ impl Versions {
             previous: self.other.and_then(|o| o.record),
             selected_older: app.using_previous().then(|| app.version.clone()),
         };
-        atomic_write(&dir.join("active.json"), &serde_json::to_vec(&state)?)?;
+        state.save(dir)?;
         Ok(app)
     }
 }
@@ -215,20 +236,6 @@ impl Store {
     }
 
     fn bundled(&self, spec: &AppSpec) -> Option<Installed> {
-        if spec.id == SELF_ID {
-            return Some(Installed {
-                bundled: true,
-                version: std::env::var("COLLECTOR_BASE_VERSION")
-                    .ok()
-                    .and_then(|v| Version::parse(&v).ok())
-                    .unwrap_or_else(current_version),
-                exe: std::env::var_os("COLLECTOR_BASE_EXE")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::current_exe().ok())?,
-                other: None,
-                updated_at: None,
-            });
-        }
         let dir = self.tools.join(&spec.id);
         let version =
             Version::parse(fs::read_to_string(dir.join("version.txt")).ok()?.trim()).ok()?;
@@ -248,26 +255,47 @@ impl Store {
         })
     }
 
-    // The highest two distinct local versions form a stable pair. Prefer a
-    // bundled copy on a tie. An older version only wins by explicit selection.
+    // The running Collector sets the minimum, even with an older launcher on disk.
+    // A staged download is never exposed as a second user choice.
+    fn collector(&self, spec: &AppSpec, state: State) -> Result<Local> {
+        let version = current_version();
+        let exe = std::env::current_exe()?;
+        if let Some(build) = state.for_collector().current
+            && build.version >= version
+        {
+            let path = build.executable(&self.dir(spec), &spec.package()?)?;
+            if path == exe || (build.version > version && path.is_file()) {
+                return Ok(Local::downloaded(build, path));
+            }
+        }
+        Ok(Local {
+            app: Installed {
+                version,
+                exe,
+                other: None,
+                updated_at: None,
+                bundled: true,
+            },
+            record: None,
+        })
+    }
+
     fn versions(&self, spec: &AppSpec) -> Result<Option<Versions>> {
         let dir = self.dir(spec);
         let state = read_state(&dir)?;
-        let bundled = self.bundled(spec);
-        let base_version = bundled.as_ref().map(|app| app.version.clone());
+        if spec.id == SELF_ID {
+            return Ok(Some(Versions {
+                active: self.collector(spec, state)?,
+                other: None,
+            }));
+        }
+        // Tools keep their two highest distinct versions, with the bundled
+        // copy winning a tie and older selections retained across restarts.
         let mut choices = Vec::with_capacity(3);
-        if let Some(app) = bundled {
+        if let Some(app) = self.bundled(spec) {
             choices.push(Local { app, record: None });
         }
         for build in [state.current, state.previous].into_iter().flatten() {
-            // The original launcher can only hand off to a newer Collector.
-            if spec.id == SELF_ID
-                && base_version
-                    .as_ref()
-                    .is_some_and(|base| build.version <= *base)
-            {
-                continue;
-            }
             let exe = build.executable(&dir, &spec.package()?)?;
             if exe.is_file() {
                 choices.push(Local::downloaded(build, exe));
@@ -293,6 +321,14 @@ impl Store {
     }
 
     pub fn install(&self, spec: &AppSpec, offer: &Offer) -> Result<Installed> {
+        if spec.id == SELF_ID {
+            // Avoid a redundant download. activate() rechecks under the install lock.
+            let installed = self.collector(spec, read_state(&self.dir(spec))?)?;
+            ensure!(
+                offer.version > installed.app.version,
+                "Collector sa dá aktualizovať iba na novšiu verziu."
+            );
+        }
         let bytes = Github::new()?.download(spec, offer)?;
         self.activate(spec, &offer.version, &bytes)
     }
@@ -321,11 +357,25 @@ impl Store {
             "Táto alebo novšia verzia je už nainštalovaná."
         );
         let (active, stage) = self.stage(spec, version, bytes)?;
-        let app = Versions {
-            active,
-            other: previous,
-        }
-        .save(&dir)?;
+        let app = if spec.id == SELF_ID {
+            // Older launchers expect current to name the update. Keep a
+            // recovery record only until the new window first opens.
+            State {
+                current: active.record,
+                previous: previous
+                    .and_then(|app| app.record)
+                    .filter(|build| build.version == current_version()),
+                ..State::default()
+            }
+            .save(&dir)?;
+            active.app
+        } else {
+            Versions {
+                active,
+                other: previous,
+            }
+            .save(&dir)?
+        };
         let _ = stage.keep();
         Ok(app)
     }
@@ -393,6 +443,10 @@ impl Store {
     }
 
     pub fn switch(&self, spec: &AppSpec, expected: &Installed) -> Result<Installed> {
+        ensure!(
+            spec.id != SELF_ID,
+            "Collector sa dá aktualizovať iba na novšiu verziu."
+        );
         let dir = self.dir(spec);
         let _lock = lock(&dir)?;
         let (old, active) = self.checked_pair(spec, expected)?;
@@ -404,7 +458,10 @@ impl Store {
     }
 
     pub fn open_once(&self, spec: &AppSpec, expected: &Installed) -> Result<Child> {
-        ensure!(spec.id != SELF_ID, "Collector sa prepína reštartom.");
+        ensure!(
+            spec.id != SELF_ID,
+            "Collector sa dá aktualizovať iba na novšiu verziu."
+        );
         let _lock = lock(&self.dir(spec))?;
         let (_, other) = self.checked_pair(spec, expected)?;
         launch(&other.app.exe)
@@ -421,7 +478,7 @@ impl Store {
             return Ok(false);
         }
         let _lock = lock(&dir)?;
-        let state = read_state(&dir)?;
+        let state = read_state(&dir)?.for_collector();
         let Some(build) = state.current else {
             return Ok(false);
         };
@@ -429,11 +486,17 @@ impl Store {
             return Ok(false);
         }
         if let Err(e) = self.start_build(&dir, &spec, &build) {
-            let fallback = State {
-                current: state.previous,
+            let working = State {
+                current: state
+                    .previous
+                    .filter(|old| old.version > current_version() && old.version < build.version),
                 ..State::default()
             };
-            atomic_write(&dir.join("active.json"), &serde_json::to_vec(&fallback)?)?;
+            working.save(&dir)?;
+            if let Some(confirmed) = working.current {
+                self.start_build(&dir, &spec, &confirmed)?;
+                return Ok(true);
+            }
             return Err(e);
         }
         Ok(true)
@@ -451,7 +514,6 @@ impl Store {
             .env("COLLECTOR_HOME", &self.root)
             .env("COLLECTOR_TOOLS", &self.tools)
             .env("COLLECTOR_BASE_EXE", std::env::current_exe()?)
-            .env("COLLECTOR_BASE_VERSION", current_version().to_string())
             .env("COLLECTOR_LAUNCH", launch.path().file_name().unwrap())
             .env("COLLECTOR_EXPECTED", build.version.to_string())
             .spawn()
@@ -473,6 +535,26 @@ impl Store {
         }
     }
 
+    fn confirm_collector(dir: &Path) -> Result<()> {
+        let state = read_state(dir)?;
+        if state.previous.is_none() && state.selected_older.is_none() {
+            return Ok(());
+        }
+        let state = state.for_collector();
+        if state
+            .current
+            .as_ref()
+            .is_some_and(|build| build.version == current_version())
+        {
+            State {
+                current: state.current,
+                ..State::default()
+            }
+            .save(dir)?;
+        }
+        Ok(())
+    }
+
     pub fn confirm_window(&self) -> Result<()> {
         if let Ok(launch) = std::env::var("COLLECTOR_LAUNCH") {
             ensure!(
@@ -480,6 +562,8 @@ impl Store {
                 "Neplatné potvrdenie."
             );
             let dir = self.dir(&AppSpec::collector());
+            // The parent holds install.lock until the ready file is present.
+            Self::confirm_collector(&dir)?;
             File::create_new(dir.join(launch).join("ready"))?;
         }
         Ok(())
@@ -835,50 +919,166 @@ mod tests {
         assert!(!dir.path().join("bad").exists());
     }
 
+    fn collector_bytes(package: &Package) -> Vec<u8> {
+        if package.asset.ends_with(".zip") {
+            zip(&package.bin, b"collector")
+        } else {
+            b"MZcollector".to_vec()
+        }
+    }
+
     #[test]
-    fn collector_switches_locally_without_overwriting_the_base_launcher() {
+    fn collector_only_updates_above_both_running_and_staged_versions() {
         let tmp = TempDir::new().unwrap();
         let db = store(&tmp);
         let spec = AppSpec::collector();
         let Ok(package) = spec.package() else { return };
-        let version = Version::new(current_version().major + 1, 0, 0);
-        let data = if package.asset.ends_with(".zip") {
-            zip(&package.bin, b"updated")
-        } else {
-            b"MZupdated".to_vec()
-        };
-        let new = db.activate(&spec, &version, &data).unwrap();
-        assert_eq!(new.other, Some(current_version()));
-        assert!(db.open_once(&spec, &new).is_err());
-        let original = db.switch(&spec, &new).unwrap();
-        assert!(original.bundled);
-        assert_eq!(original.version, current_version());
-        assert!(!db.start_update().unwrap());
-        let reloaded = db.installed(&spec).unwrap().unwrap();
-        assert_eq!(reloaded.other, Some(version));
-        assert_eq!(db.switch(&spec, &reloaded).unwrap().exe, new.exe);
-        assert!(read_state(&db.dir(&spec)).unwrap().current.is_some());
+        let data = collector_bytes(&package);
+        let running = current_version();
+        let next = Version::new(running.major + 1, 0, 0);
+        let later = Version::new(running.major + 2, 0, 0);
+        let older = Version::new(0, 0, 1);
+        for rejected in [&older, &running] {
+            assert!(
+                db.install(&spec, &Offer::fixture(rejected.clone()))
+                    .is_err()
+            );
+            assert!(db.activate(&spec, rejected, &data).is_err());
+        }
+        let staged = db.activate(&spec, &next, &data).unwrap();
+        assert_eq!(staged.version, next);
+        assert!(staged.other.is_none());
+        assert!(db.install(&spec, &Offer::fixture(next.clone())).is_err());
+        let path = db.dir(&spec).join("active.json");
+        let before = fs::read(&path).unwrap();
+        assert!(db.switch(&spec, &staged).is_err());
+        assert!(db.open_once(&spec, &staged).is_err());
+        assert!(db.cache_previous(&spec, &older, &data, &next).is_err());
+        assert!(
+            db.fetch_previous(&spec, &Offer::fixture(older), &next)
+                .is_err()
+        );
+        assert!(db.activate(&spec, &next, &data).is_err());
+        assert!(db.activate(&spec, &running, &data).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let updated = db.activate(&spec, &later, &data).unwrap();
+        assert!(updated.other.is_none());
+        assert!(read_state(&db.dir(&spec)).unwrap().previous.is_none());
+        assert!(db.activate(&spec, &next, &data).is_err());
+        let reloaded = store(&tmp).installed(&spec).unwrap().unwrap();
+        assert_eq!(reloaded.version, later);
+        assert!(reloaded.other.is_none());
+        assert!(db.switch(&spec, &reloaded).is_err());
     }
 
     #[test]
-    fn corrupted_self_update_restores_the_original() {
+    fn legacy_collector_choices_cannot_pin_the_launcher_to_an_older_version() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let spec = AppSpec::collector();
+        let Ok(package) = spec.package() else { return };
+        let data = collector_bytes(&package);
+        let dir = db.dir(&spec);
+        let running = current_version();
+        let first = Version::new(running.major + 1, 0, 0);
+        let newest = Version::new(running.major + 2, 0, 0);
+        db.activate(&spec, &first, &data).unwrap();
+        let first_record = read_state(&dir).unwrap().current.unwrap();
+        db.activate(&spec, &newest, &data).unwrap();
+        let newest_record = read_state(&dir).unwrap().current.unwrap();
+        for current in [None, Some(first_record.clone())] {
+            let selected = current
+                .as_ref()
+                .map_or_else(|| running.clone(), |b| b.version.clone());
+            let legacy = State {
+                current,
+                previous: Some(newest_record.clone()),
+                selected_older: Some(selected),
+            };
+            legacy.save(&dir).unwrap();
+            let found = db.installed(&spec).unwrap().unwrap();
+            assert_eq!(found.version, newest);
+            assert!(found.other.is_none());
+            assert!(db.switch(&spec, &found).is_err());
+            assert!(db.activate(&spec, &first, &data).is_err());
+            assert_eq!(
+                read_state(&dir)
+                    .unwrap()
+                    .for_collector()
+                    .current
+                    .unwrap()
+                    .version,
+                newest
+            );
+        }
+
+        // A newer launcher must ignore every older record, including legacy selections.
+        let mut old = first_record;
+        old.version = Version::new(0, 0, 1);
+        State {
+            current: Some(old.clone()),
+            previous: None,
+            selected_older: Some(old.version),
+        }
+        .save(&dir)
+        .unwrap();
+        assert!(!db.start_update().unwrap());
+        let found = db.installed(&spec).unwrap().unwrap();
+        assert_eq!(found.version, running);
+        assert!(found.other.is_none());
+    }
+
+    #[test]
+    fn confirmed_collector_forgets_recovery_record_and_old_selection() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let spec = AppSpec::collector();
+        let dir = db.dir(&spec);
+        let older = Build {
+            version: Version::new(0, 0, 1),
+            folder: "build-old".into(),
+            hash: "test".into(),
+            updated_at: None,
+        };
+        let active = Build {
+            version: current_version(),
+            folder: "build-active".into(),
+            ..older.clone()
+        };
+        for legacy in [false, true] {
+            let mut state = State {
+                current: Some(active.clone()),
+                previous: Some(older.clone()),
+                ..State::default()
+            };
+            if legacy {
+                std::mem::swap(&mut state.current, &mut state.previous);
+                state.selected_older = Some(older.version.clone());
+            }
+            state.save(&dir).unwrap();
+            Store::confirm_collector(&dir).unwrap();
+            let saved = read_state(&dir).unwrap();
+            assert_eq!(saved.current.unwrap().version, current_version());
+            assert!(saved.previous.is_none());
+            assert!(saved.selected_older.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_collector_install_does_not_replace_the_working_launcher() {
         let tmp = TempDir::new().unwrap();
         let store = store(&tmp);
         let spec = AppSpec::collector();
         let Ok(package) = spec.package() else { return };
         let version = Version::new(current_version().major + 1, 0, 0);
-        let data = if package.asset.ends_with(".zip") {
-            zip(&package.bin, b"original")
-        } else {
-            b"MZoriginal".to_vec()
-        };
-        let app = store.activate(&spec, &version, &data).unwrap();
+        let app = store
+            .activate(&spec, &version, &collector_bytes(&package))
+            .unwrap();
         fs::write(&app.exe, b"corrupt").unwrap();
         assert!(store.start_update().is_err());
-        assert_eq!(
-            store.installed(&spec).unwrap().unwrap().version,
-            current_version()
-        );
+        let working = store.installed(&spec).unwrap().unwrap();
+        assert_eq!(working.version, current_version());
+        assert!(working.other.is_none());
         assert!(!store.start_update().unwrap());
     }
 

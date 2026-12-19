@@ -191,7 +191,10 @@ impl Github {
     }
 
     pub fn previous(&self, spec: &AppSpec, before: &Version) -> Result<Option<Offer>> {
-        ensure!(spec.id != SELF_ID, "Collector používa iba lokálnu zálohu.");
+        ensure!(
+            spec.id != SELF_ID,
+            "Collector sa dá aktualizovať iba na novšiu verziu."
+        );
         let data = self.get(
             spec,
             "releases?per_page=20",

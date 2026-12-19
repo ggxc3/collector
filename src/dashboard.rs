@@ -85,9 +85,11 @@ impl Item {
 
     pub fn available(&self) -> Option<&Offer> {
         self.offer.as_ref().filter(|o| {
-            self.installed
-                .as_ref()
-                .is_none_or(|i| o.version > *i.latest())
+            (self.spec.id != SELF_ID || o.version > current_version())
+                && self
+                    .installed
+                    .as_ref()
+                    .is_none_or(|i| o.version > *i.latest())
         })
     }
 
@@ -110,7 +112,7 @@ impl Item {
             && self
                 .installed
                 .as_ref()
-                .is_some_and(|i| i.version != current_version())
+                .is_some_and(|i| i.version > current_version())
     }
 }
 
@@ -217,7 +219,7 @@ impl Dashboard {
                 }
             }
             Op::Open(n) => {
-                if self.items[n].busy == Some(Work::Switch) {
+                if n == 0 || self.items[n].busy == Some(Work::Switch) {
                     return;
                 }
                 if let Some(installed) = &self.items[n].installed {
@@ -238,6 +240,9 @@ impl Dashboard {
                 self.check_one(0, cx);
             }
             Op::Restart => {
+                if !self.items[0].pending() {
+                    return;
+                }
                 if self.items.iter().any(|i| i.busy.is_some()) {
                     self.notice = Some(("Počkaj na dokončenie inštalácie.".into(), false));
                 } else if let Err(e) = store::restart() {
@@ -297,8 +302,6 @@ impl Dashboard {
                     } else if let Some(offer) = item.available() {
                         let version = &offer.version;
                         (format!("Collector {version} je k dispozícii. Aktualizáciu spustíš tlačidlom vľavo dole."), false)
-                    } else if item.using_previous() {
-                        ("Používaš staršiu verziu Collectora. Na novšiu sa vrátiš šípkou vedľa čísla verzie.".into(), false)
                     } else {
                         ("Používaš aktuálnu verziu Collectora.".into(), false)
                     });
@@ -350,12 +353,17 @@ impl Dashboard {
 
     fn run(&mut self, index: usize, work: Work, cx: &mut Context<Self>) {
         let item = &mut self.items[index];
-        if item.busy.is_some() {
+        if item.busy.is_some() || (item.spec.id == SELF_ID && work != Work::Update) {
             return;
         }
         let installed = item.installed.clone();
         let offer = match work {
-            Work::Update => item.available().cloned(),
+            Work::Update => {
+                let Some(offer) = item.available() else {
+                    return;
+                };
+                Some(offer.clone())
+            }
             Work::FetchPrevious => match &item.history {
                 History::Available(offer) => Some(offer.clone()),
                 _ => return,
@@ -391,12 +399,10 @@ impl Dashboard {
                         let version = &installed.version;
                         let name = &item.spec.name;
                         if index == 0 {
-                            let text = if *version == current_version() {
-                                format!("Collector v{version} zostane aktívny.")
-                            } else {
-                                format!("Collector v{version} sa otvorí po reštarte.")
-                            };
-                            this.notice = Some((text, false));
+                            this.notice = Some((
+                                format!("Collector v{version} sa otvorí po reštarte."),
+                                false,
+                            ));
                         } else if this.page != Page::Versions(index) {
                             let text = if work == Work::FetchPrevious {
                                 format!(

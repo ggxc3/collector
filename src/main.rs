@@ -37,12 +37,10 @@ fn main() {
         Ok(store) => store,
         Err(e) => return error(e.to_string()),
     };
-    if !std::env::args_os().any(|s| s == "--original") {
-        match store.start_update() {
-            Ok(true) => return,
-            Err(e) => error(format!("{e}\nSpustí sa pôvodný Collector.")),
-            Ok(false) => {}
-        }
+    match store.start_update() {
+        Ok(true) => return,
+        Err(e) => error(format!("{e}\nAktualizácia sa nedokončila.")),
+        Ok(false) => {}
     }
     gpui_kit::application()
         .with_assets(assets::Assets)

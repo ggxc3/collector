@@ -9,7 +9,13 @@ Súčasťou balíkov sú **100mscript v@MEASURE@** a **XML → CSV v@XML@**. Po 
 
 **Vo Windows stačí jedna z dvoch možností.** Inštalátor uloží program, pribalené nástroje aj neskoršie aktualizácie pod `%LOCALAPPDATA%\sk.ggxc3.collector`. Po inštalácii môžeš súbor `Collector-Setup.exe` odstrániť.
 
-## Porovnanie verzií
+## Aktualizácie iba na novšie vydania
+
+Collector sa aktualizuje iba na vyššiu verziu. Vľavo dole zostáva tlačidlo na aktualizáciu alebo reštart a číslo verzie. Šípka na návrat k staršiemu Collectoru zmizla.
+
+## Porovnanie verzií nástrojov
+
+Pri **100mscript** a **XML → CSV** si môžeš naďalej vyskúšať predchádzajúcu verziu. Aktualizácia Collectora zachová tvoj výber pre každý nástroj.
 
 Klikni na **číslo verzie** pri názve aplikácie na ploche alebo prejdi do **Aktualizácie → Verzie**. Ak staršiu verziu ešte nemáš, klikni na **Stiahnuť**. Potom funguje prepínanie aj bez internetu.
 
