@@ -4,26 +4,58 @@ use crate::{
     store::{self, Installed, Store, current_version},
 };
 
+use anyhow::Context as _;
 use gpui_kit::{AppContext, Context, FocusHandle, Window};
 use std::path::Path;
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 #[derive(PartialEq, Copy, Clone)]
 pub enum Page {
     Desktop,
     Updates,
+    Versions(usize),
 }
 
 #[derive(Clone, Copy)]
 pub enum Op {
     Page(Page),
+    Back,
     Check,
     Open(usize),
-    Download(usize),
-    Rollback(usize),
+    Run(usize, Work),
+    FindPrevious(usize),
     CheckSelf,
     Restart,
     Dismiss,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Update,
+    FetchPrevious,
+    Switch,
+    OpenOnce,
+}
+
+impl Work {
+    pub fn progress(self) -> &'static str {
+        match self {
+            Self::Update | Self::FetchPrevious => "Sťahujem…",
+            Self::Switch => "Prepínam…",
+            Self::OpenOnce => "Otváram…",
+        }
+    }
+}
+
+#[derive(Default)]
+pub enum History {
+    #[default]
+    Unknown,
+    Checking,
+    Available(Offer),
+    Empty,
+    Failed(String),
 }
 
 pub struct Item {
@@ -31,8 +63,9 @@ pub struct Item {
     pub installed: Option<Installed>,
     pub offer: Option<Offer>,
     pub error: Option<String>,
-    pub busy: bool,
+    pub busy: Option<Work>,
     pub checking: bool,
+    pub history: History,
 }
 
 impl Item {
@@ -44,8 +77,9 @@ impl Item {
             installed: installed.unwrap_or_default(),
             offer: None,
             error,
-            busy: false,
+            busy: None,
             checking: false,
+            history: History::Unknown,
         }
     }
 
@@ -53,8 +87,14 @@ impl Item {
         self.offer.as_ref().filter(|o| {
             self.installed
                 .as_ref()
-                .is_none_or(|i| o.version > i.version)
+                .is_none_or(|i| o.version > *i.latest())
         })
+    }
+
+    pub fn using_previous(&self) -> bool {
+        self.installed
+            .as_ref()
+            .is_some_and(Installed::using_previous)
     }
 
     pub fn date_label(&self) -> &'static str {
@@ -78,10 +118,17 @@ pub struct Dashboard {
     pub store: Store,
     pub focus: FocusHandle,
     pub page: Page,
+    pub return_page: Page,
     pub items: Vec<Item>,
     pub notice: Option<(String, bool)>,
     pub checked: Option<Instant>,
     show_self_check: bool,
+}
+
+fn wait_for_exit(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 impl Dashboard {
@@ -97,6 +144,7 @@ impl Dashboard {
             store,
             focus,
             page: Page::Desktop,
+            return_page: Page::Updates,
             items,
             notice: None,
             checked: None,
@@ -132,13 +180,46 @@ impl Dashboard {
         dashboard
     }
 
-    pub fn action(&mut self, op: Op, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn action(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
+        // A navigation or version action can remove the focused button.
+        // Keep Escape, F5 and Tab working on the next view.
+        if matches!(
+            op,
+            Op::Page(_) | Op::Back | Op::Run(..) | Op::FindPrevious(_)
+        ) {
+            window.focus(&self.focus, cx);
+        }
         match op {
             Op::Dismiss => {}
+            Op::Page(Page::Versions(n)) => {
+                if n != 0 && self.items[n].installed.is_some() {
+                    if !matches!(self.page, Page::Versions(_)) {
+                        self.return_page = self.page;
+                    }
+                    self.page = Page::Versions(n);
+                    if matches!(self.items[n].history, History::Unknown | History::Failed(_)) {
+                        self.find_previous(n, cx);
+                    }
+                }
+            }
             Op::Page(page) => self.page = page,
-            Op::Check => self.refresh(cx),
+            Op::Back => {
+                self.page = match self.page {
+                    Page::Versions(_) => self.return_page,
+                    _ => Page::Desktop,
+                };
+            }
+            Op::Check => {
+                self.refresh(cx);
+                if let Page::Versions(n) = self.page {
+                    self.find_previous(n, cx);
+                }
+            }
             Op::Open(n) => {
+                if self.items[n].busy == Some(Work::Switch) {
+                    return;
+                }
                 if let Some(installed) = &self.items[n].installed {
                     self.launch(&installed.exe.clone());
                 } else if self.items[n].available().is_some() {
@@ -150,33 +231,14 @@ impl Dashboard {
                     }
                 }
             }
-            Op::Download(n) => self.download(n, cx),
-            Op::Rollback(n) => {
-                let item = &mut self.items[n];
-                if !item.busy {
-                    match self.store.rollback(&item.spec) {
-                        Ok(installed) => {
-                            item.installed = installed;
-                            self.notice = Some((
-                                if n == 0 {
-                                    "Pôvodná verzia sa otvorí po reštarte Collectora."
-                                } else {
-                                    "Predchádzajúca verzia je pripravená."
-                                }
-                                .into(),
-                                false,
-                            ));
-                        }
-                        Err(e) => self.notice = Some((e.to_string(), true)),
-                    }
-                }
-            }
+            Op::Run(n, work) => self.run(n, work, cx),
+            Op::FindPrevious(n) => self.find_previous(n, cx),
             Op::CheckSelf => {
                 self.show_self_check = true;
                 self.check_one(0, cx);
             }
             Op::Restart => {
-                if self.items.iter().any(|i| i.busy) {
+                if self.items.iter().any(|i| i.busy.is_some()) {
                     self.notice = Some(("Počkaj na dokončenie inštalácie.".into(), false));
                 } else if let Err(e) = store::restart() {
                     self.notice = Some((e.to_string(), true));
@@ -190,11 +252,7 @@ impl Dashboard {
 
     fn launch(&mut self, exe: &Path) {
         match store::launch(exe) {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
+            Ok(child) => wait_for_exit(child),
             Err(e) => self.notice = Some((e.to_string(), true)),
         }
     }
@@ -211,7 +269,7 @@ impl Dashboard {
 
     fn check_one(&mut self, index: usize, cx: &mut Context<Self>) {
         let item = &mut self.items[index];
-        if item.checking || item.busy {
+        if item.checking || item.busy.is_some() {
             return;
         }
         item.checking = true;
@@ -239,6 +297,8 @@ impl Dashboard {
                     } else if let Some(offer) = item.available() {
                         let version = &offer.version;
                         (format!("Collector {version} je k dispozícii. Aktualizáciu spustíš tlačidlom vľavo dole."), false)
+                    } else if item.using_previous() {
+                        ("Používaš staršiu verziu Collectora. Na novšiu sa vrátiš šípkou vedľa čísla verzie.".into(), false)
                     } else {
                         ("Používaš aktuálnu verziu Collectora.".into(), false)
                     });
@@ -249,42 +309,136 @@ impl Dashboard {
         .detach();
     }
 
-    fn download(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn find_previous(&mut self, index: usize, cx: &mut Context<Self>) {
         let item = &mut self.items[index];
-        if item.busy {
+        let Some(app) = &item.installed else { return };
+        if index == 0
+            || app.other.is_some()
+            || item.busy.is_some()
+            || matches!(item.history, History::Checking)
+        {
             return;
         }
-        let Some(offer) = item.available().cloned() else {
-            return;
-        };
-        item.busy = true;
         let spec = item.spec.clone();
-        let store = self.store.clone();
+        let before = app.version.clone();
+        item.history = History::Checking;
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { store.install(&spec, &offer) })
+            let (before, result) = cx
+                .background_spawn(async move {
+                    let result = Github::new().and_then(|github| github.previous(&spec, &before));
+                    (before, result)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let item = &mut this.items[index];
-                item.busy = false;
-                match result {
-                    Ok(installed) => {
-                        let message = if index == 0 {
-                            format!(
-                                "Collector {} je pripravený. Otvorí sa pri ďalšom spustení.",
-                                installed.version
-                            )
-                        } else {
-                            format!(
-                                "{} {} je pripravený na spustenie.",
-                                item.spec.name, installed.version
-                            )
-                        };
-                        item.installed = Some(installed);
-                        item.error = None;
-                        this.notice = Some((message, false));
+                if item
+                    .installed
+                    .as_ref()
+                    .is_some_and(|app| app.version == before && app.other.is_none())
+                {
+                    item.history = match result {
+                        Ok(Some(offer)) => History::Available(offer),
+                        Ok(None) => History::Empty,
+                        Err(err) => History::Failed(err.to_string()),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run(&mut self, index: usize, work: Work, cx: &mut Context<Self>) {
+        let item = &mut self.items[index];
+        if item.busy.is_some() {
+            return;
+        }
+        let installed = item.installed.clone();
+        let offer = match work {
+            Work::Update => item.available().cloned(),
+            Work::FetchPrevious => match &item.history {
+                History::Available(offer) => Some(offer.clone()),
+                _ => return,
+            },
+            Work::Switch | Work::OpenOnce => None,
+        };
+        let spec = item.spec.clone();
+        let store = self.store.clone();
+        item.busy = Some(work);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let app = || installed.as_ref().context("Chýba nainštalovaná aplikácia.");
+                    let package = || offer.as_ref().context("Balík už nie je k dispozícii.");
+                    match work {
+                        Work::Update => store.install(&spec, package()?).map(Some),
+                        Work::FetchPrevious => store
+                            .fetch_previous(&spec, package()?, &app()?.version)
+                            .map(Some),
+                        Work::Switch => store.switch(&spec, app()?).map(Some),
+                        Work::OpenOnce => {
+                            wait_for_exit(store.open_once(&spec, app()?)?);
+                            Ok(None)
+                        }
                     }
-                    Err(e) => this.notice = Some((e.to_string(), true)),
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let item = &mut this.items[index];
+                item.busy = None;
+                match result {
+                    Ok(Some(installed)) => {
+                        let version = &installed.version;
+                        let name = &item.spec.name;
+                        if index == 0 {
+                            let text = if *version == current_version() {
+                                format!("Collector v{version} zostane aktívny.")
+                            } else {
+                                format!("Collector v{version} sa otvorí po reštarte.")
+                            };
+                            this.notice = Some((text, false));
+                        } else if this.page != Page::Versions(index) {
+                            let text = if work == Work::FetchPrevious {
+                                format!(
+                                    "Staršia verzia aplikácie {name} je pripravená na porovnanie."
+                                )
+                            } else {
+                                format!("{name} sa bude spúšťať vo verzii {version}.")
+                            };
+                            this.notice = Some((text, false));
+                        }
+                        item.installed = Some(installed);
+                        item.history = History::Unknown;
+                        if work == Work::Update {
+                            item.error = None;
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(app) = &item.installed
+                            && let Some(other) = &app.other
+                        {
+                            this.notice = Some((
+                                format!("Spustená v{other}. Aktívna zostáva v{}.", app.version),
+                                false,
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(actual) = this.store.installed(&item.spec) {
+                            if actual.is_none() && this.page == Page::Versions(index) {
+                                this.page = this.return_page;
+                            }
+                            if actual.as_ref().map(|a| &a.version)
+                                != item.installed.as_ref().map(|a| &a.version)
+                                || work == Work::Switch
+                                || work == Work::OpenOnce
+                            {
+                                item.history = History::Unknown;
+                            }
+                            item.installed = actual;
+                        }
+                        this.notice = Some((e.to_string(), true));
+                    }
                 }
                 cx.notify();
             });

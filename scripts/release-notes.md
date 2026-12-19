@@ -9,11 +9,21 @@ Súčasťou balíkov sú **100mscript v@MEASURE@** a **XML → CSV v@XML@**. Po 
 
 **Vo Windows stačí jedna z dvoch možností.** Inštalátor uloží program, pribalené nástroje aj neskoršie aktualizácie pod `%LOCALAPPDATA%\sk.ggxc3.collector`. Po inštalácii môžeš súbor `Collector-Setup.exe` odstrániť.
 
+## Porovnanie verzií
+
+Klikni na **číslo verzie** pri názve aplikácie na ploche alebo prejdi do **Aktualizácie → Verzie**. Ak staršiu verziu ešte nemáš, klikni na **Stiahnuť**. Potom funguje prepínanie aj bez internetu.
+
+- **Otvoriť raz** spustí druhú verziu iba na skúšku.
+- **Prepnúť** uloží výber aj po reštarte. Aktívnu verziu spoznáš podľa zelenej značky.
+- **Vrátiť sa** obnoví novšiu verziu. Na ploche môžeš kliknúť aj na oranžovú šípku pri ikone.
+
+Rozbehnutá aplikácia zostane otvorená. Mení sa iba verzia programu pri ďalšom spustení. Pri porovnávaní ulož výstupy do rôznych priečinkov, aby si ich neprepísal.
+
+## Aktualizácia Collectora
+
 **Ak ti Collector 0.1.0 alebo 0.1.1 hlási, že vyžaduje prihlásenie**, zatvor Collector aj oba nástroje. Raz spusti nový inštalátor bez odinštalovania pôvodnej verzie. Pri prenosnej verzii rozbaľ celý nový ZIP do nového priečinka a spúšťaj Collector z neho.
 
 **Od verzie 0.1.2** sa aktualizácie kontrolujú bez prihlásenia. Collector aktualizuješ tlačidlom vľavo dole a po stiahnutí potvrdíš reštart. Zelená šípka pri ikone aktualizuje iba vybranú aplikáciu.
-
-Na kompaktnejšej ploche sú menšie ikony s verziou vedľa názvu. Pod nimi vidíš, koľko času uplynulo od pribalenia alebo aktualizácie aplikácie. Presný dátum a čas zobrazíš prejdením myšou nad ikonu.
 
 Samostatný súbor `Collector_@VERSION@.exe` slúži na aktualizáciu plochy. Súbory `.sig` obsahujú podpisy Ed25519. Balíky pre Windows nemajú podpis Authenticode.
 

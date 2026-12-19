@@ -93,7 +93,32 @@ fn release_for(spec: &AppSpec, release: Release) -> Result<Option<Offer>> {
     }))
 }
 
-// The final releases before signing was enabled. Never trust a new unsigned build.
+// Choose the nearest *older* stable version, not GitHub's listing order.
+// A malformed or untrusted package must not bypass the normal release checks.
+fn previous_release(
+    spec: &AppSpec,
+    releases: Vec<Release>,
+    before: &Version,
+) -> Result<Option<Offer>> {
+    let mut candidates: Vec<_> = releases
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| {
+            let version = Version::parse(r.tag_name.trim_start_matches('v')).ok()?;
+            (version.pre.is_empty() && version.build.is_empty() && version < *before)
+                .then_some((version, r))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, release) in candidates {
+        if let Some(offer) = release_for(spec, release)? {
+            return Ok(Some(offer));
+        }
+    }
+    Ok(None)
+}
+
+// Exact historical files from before signing. Never trust a new unsigned build.
 fn legacy_digest(id: &str, name: &str) -> Option<&'static str> {
     Some(match (id, name) {
         ("100mscript", "100mscript_0.4.0_macos_arm64.zip") => {
@@ -104,6 +129,9 @@ fn legacy_digest(id: &str, name: &str) -> Option<&'static str> {
         }
         ("xmltocsv", "XmlToCsv_0.2.0.exe") => {
             "593da8f244137bd1f3a2307cb6e9fcb4d4655b3875cb187364e2197104c0005d"
+        }
+        ("xmltocsv", "XmlToCsv_0.1.1.exe") => {
+            "cb39bcea8d5b7e5be572c31eb3a941fc0718ac2c42085c55cdcea395450fffd6"
         }
         _ => return None,
     })
@@ -160,6 +188,17 @@ impl Github {
             METADATA_LIMIT,
         )?;
         release_for(spec, serde_json::from_slice(&data)?)
+    }
+
+    pub fn previous(&self, spec: &AppSpec, before: &Version) -> Result<Option<Offer>> {
+        ensure!(spec.id != SELF_ID, "Collector používa iba lokálnu zálohu.");
+        let data = self.get(
+            spec,
+            "releases?per_page=20",
+            "application/vnd.github+json",
+            METADATA_LIMIT,
+        )?;
+        previous_release(spec, serde_json::from_slice(&data)?, before)
     }
 
     pub fn download(&self, spec: &AppSpec, offer: &Offer) -> Result<Vec<u8>> {
@@ -331,6 +370,89 @@ mod tests {
         assert!(verify(&spec, &offer, data, Some(&signature)).is_err());
         assert!(verify(&spec, &offer, data, Some(&[1; 64])).is_err());
         assert!(read_limited(&data[..], 3).is_err());
+    }
+
+    fn windows_release(tag: &str) -> Release {
+        let name = format!("XmlToCsv_{}.exe", tag.trim_start_matches('v'));
+        Release {
+            tag_name: tag.into(),
+            assets: vec![
+                Asset {
+                    id: 1,
+                    name: name.clone(),
+                    size: 120,
+                    digest: Some(format!("sha256:{}", "a".repeat(64))),
+                },
+                Asset {
+                    id: 2,
+                    name: format!("{name}.sig"),
+                    size: 64,
+                    digest: None,
+                },
+            ],
+            draft: false,
+            prerelease: false,
+        }
+    }
+
+    #[test]
+    fn previous_is_the_closest_stable_version_for_the_same_platform() {
+        let xml = crate::catalog::parse(crate::catalog::BUILTINS)
+            .unwrap()
+            .remove(1);
+        let spec = crate::catalog::windows_release_fixture(xml);
+        let before = Version::new(1, 0, 0);
+        let mut draft = windows_release("v0.14.0");
+        draft.draft = true;
+        let mut beta = windows_release("v0.13.0");
+        beta.prerelease = true;
+        let mut wrong = windows_release("v0.12.0");
+        wrong.assets[0].name = "XmlToCsv_0.12.0_macos_arm64.zip".into();
+        let other = vec![
+            draft,
+            beta,
+            wrong,
+            windows_release("v0.11.0-alpha"),
+            windows_release("v0.11.0+build"),
+            windows_release("not-a-version"),
+            windows_release("v1.0.0"),
+            windows_release("v1.1.0"),
+        ];
+        assert!(previous_release(&spec, other, &before).unwrap().is_none());
+        let releases = vec![
+            windows_release("v0.9.0"),
+            windows_release("v0.10.0"),
+            windows_release("v0.1.0"),
+        ];
+        let result = previous_release(&spec, releases, &before).unwrap().unwrap();
+        assert_eq!(result.version, Version::new(0, 10, 0));
+        assert_eq!(result.asset.name, "XmlToCsv_0.10.0.exe");
+    }
+
+    #[test]
+    fn history_rejects_unsigned_and_replaced_legacy_files() {
+        let xml = crate::catalog::parse(crate::catalog::BUILTINS)
+            .unwrap()
+            .remove(1);
+        let spec = crate::catalog::windows_release_fixture(xml);
+        let before = Version::new(0, 2, 0);
+        let mut unsigned = windows_release("v0.1.2");
+        unsigned.assets.pop();
+        assert!(previous_release(&spec, vec![unsigned], &before).is_err());
+        let mut changed = windows_release("v0.1.1");
+        changed.assets.pop();
+        assert!(previous_release(&spec, vec![changed], &before).is_err());
+        let mut pinned = windows_release("v0.1.1");
+        pinned.assets.pop();
+        pinned.assets[0].digest = Some(format!(
+            "sha256:{}",
+            legacy_digest("xmltocsv", "XmlToCsv_0.1.1.exe").unwrap()
+        ));
+        let result = previous_release(&spec, vec![pinned], &before)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.version, Version::new(0, 1, 1));
+        assert!(verify(&spec, &result, &[0; 120], None).is_err());
     }
 
     #[test]

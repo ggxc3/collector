@@ -24,7 +24,7 @@ fn sample(
         item.installed = Some(store::Installed {
             version: version.clone(),
             exe: "nonexistent".into(),
-            previous: None,
+            other: None,
             bundled: false,
             updated_at: Some(now - if n == 1 { 12 * 60 } else { 3 * 3600 }),
         });
@@ -75,7 +75,7 @@ fn desktop_and_update_controls_are_separate(cx: &mut TestAppContext) {
         window.click(("tile", 1usize), cx);
         window.render_frame(cx);
         assert!(view.read(cx).notice.as_ref().unwrap().1);
-        assert!(!view.read(cx).items[1].busy);
+        assert!(view.read(cx).items[1].busy.is_none());
         window.click("updates", cx);
         window.render_frame(cx);
         assert!(window.find(("download", 1usize)).visible());
@@ -115,7 +115,8 @@ fn compact_grid_and_update_sheet_scroll_independently(cx: &mut TestAppContext) {
                         installed: dash.items[1].installed.clone(),
                         offer: None,
                         error: None,
-                        busy: false,
+                        busy: None,
+                        history: Default::default(),
                         checking: false,
                     });
                 }
@@ -157,6 +158,189 @@ fn compact_grid_and_update_sheet_scroll_independently(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+#[cfg(test)]
+fn local_pair(store: &Store) -> catalog::AppSpec {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let app = catalog::parse(catalog::BUILTINS).unwrap().remove(0);
+    let package = app.package().unwrap();
+    let bundle = store.tools.join(&app.id);
+    let previous = bundle.join(&package.bin);
+    fs::create_dir_all(previous.parent().unwrap()).unwrap();
+    fs::write(previous, b"old").unwrap();
+    fs::write(bundle.join("version.txt"), b"0.4.0").unwrap();
+    let dir = store.root.join("installed").join(&app.id);
+    let current = dir.join("build-ui").join(&package.bin);
+    fs::create_dir_all(current.parent().unwrap()).unwrap();
+    fs::write(current, b"new").unwrap();
+    let state = serde_json::json!({
+        "current": {
+            "version": "0.5.0", "folder": "build-ui",
+            "hash": hex::encode(Sha256::digest(b"new")),
+            "updated_at": 1_700_000_000
+        },
+        "previous": null
+    });
+    fs::write(dir.join("active.json"), state.to_string()).unwrap();
+    app
+}
+
+#[cfg(test)]
+#[gpui_kit::test]
+fn version_controls_round_trip_without_opening_a_tool_or_redownloading(cx: &mut TestAppContext) {
+    use dashboard::{History, Page};
+    if !cfg!(any(windows, target_os = "macos")) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store {
+        root: tmp.path().into(),
+        tools: tmp.path().join("tools"),
+    };
+    let spec = local_pair(&db);
+    let v4 = Version::new(0, 4, 0);
+    let v5 = Version::new(0, 5, 0);
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(680.), px(470.)), |window, cx| {
+            let dash = cx.new(|cx| {
+                let mut dash = Dashboard::load(db.clone(), window, cx);
+                dash.items[1].offer = Some(github::Offer::fixture(v5.clone()));
+                dash
+            });
+            view = Some(dash.clone());
+            Root::new(dash, window, cx)
+        })
+        .into();
+    let view = view.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("tile-versions", 1usize), cx);
+        window.render_frame(cx);
+        assert!(matches!(view.read(cx).page, Page::Versions(1)));
+        assert!(matches!(view.read(cx).items[1].history, History::Unknown));
+        assert!(view.read(cx).notice.is_none(), "number must not launch app");
+        assert!(window.find(("open-once", 1usize)).visible());
+        assert!(window.find(("switch-version", 1usize)).visible());
+        assert!(window.try_find(("fetch-previous", 1usize)).is_none());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(matches!(view.read(cx).page, Page::Desktop));
+        window.click("updates", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("versions", 0usize)).is_none());
+        window.click(("versions", 1usize), cx);
+        window.render_frame(cx);
+        assert!(window.find(("open-active", 1usize)).visible());
+        window.click(("switch-version", 1usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(db.installed(&spec).unwrap().unwrap().version, v4);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).count(), 0);
+        assert!(view.read(cx).items[1].using_previous());
+        assert!(view.read(cx).notice.is_none());
+        assert!(window.find(("switch-version", 1usize)).visible());
+        window.click("versions-back", cx);
+        window.render_frame(cx);
+        assert!(matches!(view.read(cx).page, Page::Updates));
+        assert!(window.try_find(("download", 1usize)).is_none());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("badge", 1usize)).is_none());
+        assert!(window.find(("restore", 1usize)).visible());
+        view.update(cx, |dashboard, cx| {
+            dashboard.items[1].offer = Some(github::Offer::fixture(Version::new(0, 6, 0)));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).count(), 1);
+        assert!(window.find(("badge", 1usize)).visible());
+        view.update(cx, |dashboard, cx| {
+            dashboard.items[1].offer = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click(("restore", 1usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(db.installed(&spec).unwrap().unwrap().version, v5);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("restore", 1usize)).is_none());
+        assert!(!view.read(cx).items[1].using_previous());
+        assert!(!view.read(cx).notice.as_ref().unwrap().1);
+    })
+    .unwrap();
+}
+
+#[cfg(test)]
+#[gpui_kit::test]
+fn fresh_install_offers_a_download_only_after_lookup_and_keeps_open_available(
+    cx: &mut TestAppContext,
+) {
+    use dashboard::History;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store {
+        root: tmp.path().into(),
+        tools: tmp.path().join("tools"),
+    };
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(680.), px(470.)), |window, cx| {
+            let dash = cx.new(|cx| {
+                let mut dash = sample(db, window, cx);
+                dash.items[2].history = History::Checking;
+                dash
+            });
+            view = Some(dash.clone());
+            Root::new(dash, window, cx)
+        })
+        .into();
+    let view = view.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("tile-versions", 2usize), cx);
+        window.render_frame(cx);
+        assert!(window.find(("open-active", 2usize)).visible());
+        assert!(window.try_find(("find-previous", 2usize)).is_none());
+        for state in [
+            History::Failed("GitHub nie je dostupný.".into()),
+            History::Empty,
+        ] {
+            view.update(cx, |dashboard, cx| {
+                dashboard.items[2].history = state;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find(("find-previous", 2usize)).visible());
+            assert!(window.find(("open-active", 2usize)).visible());
+            assert!(window.try_find(("fetch-previous", 2usize)).is_none());
+            assert!(window.try_find(("switch-version", 2usize)).is_none());
+        }
+        view.update(cx, |dashboard, cx| {
+            dashboard.items[2].history =
+                History::Available(github::Offer::fixture(Version::new(0, 1, 1)));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find(("fetch-previous", 2usize)).visible());
+        assert!(window.try_find(("open-once", 2usize)).is_none());
+        assert!(window.try_find(("switch-version", 2usize)).is_none());
+        assert!(view.read(cx).items[2].busy.is_none());
+        assert_eq!(view.read(cx).count(), 0);
+    })
+    .unwrap();
+    assert!(!tmp.path().join("installed").exists());
+}
+
 #[cfg(all(feature = "preview", target_os = "macos"))]
 pub fn render_desktop() {
     use gpui_kit::{HeadlessAppContext, platform};
@@ -186,7 +370,17 @@ pub fn render_desktop() {
             .unwrap()
             .into();
         let view = view.unwrap();
-        for page in ["desktop", "offers", "updates"] {
+        let second = cx.update(|cx| view.read(cx).items[2].installed.clone());
+        for page in [
+            "desktop",
+            "offers",
+            "updates",
+            "versions",
+            "older",
+            "rollback-desktop",
+            "rollback-list",
+            "archive",
+        ] {
             cx.update_window(handle, |_, window, cx| {
                 if page == "offers" {
                     view.update(cx, |dashboard, cx| {
@@ -197,8 +391,36 @@ pub fn render_desktop() {
                         dashboard.items[2].installed = None;
                         cx.notify();
                     });
-                } else if page != "desktop" {
-                    window.click(page, cx);
+                } else if page == "versions" {
+                    view.update(cx, |dashboard, cx| {
+                        dashboard.items[0].offer = None;
+                        dashboard.items[2].installed = second.clone();
+                        let app = dashboard.items[1].installed.as_mut().unwrap();
+                        app.other = Some(app.version.clone());
+                        app.version = Version::new(0, 5, 0);
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    window.click(("versions", 1usize), cx);
+                } else if page == "older" {
+                    view.update(cx, |dashboard, cx| {
+                        let app = dashboard.items[1].installed.as_mut().unwrap();
+                        std::mem::swap(&mut app.version, app.other.as_mut().unwrap());
+                        app.updated_at = Some(jiff::Timestamp::now().as_second() - 3 * 86400);
+                        cx.notify();
+                    });
+                } else if page == "rollback-desktop" {
+                    window.click("versions-close", cx);
+                } else if page == "rollback-list" || page == "updates" {
+                    window.click("updates", cx);
+                } else if page == "archive" {
+                    view.update(cx, |dashboard, cx| {
+                        dashboard.items[2].history = dashboard::History::Available(
+                            github::Offer::fixture(Version::new(0, 1, 1)),
+                        );
+                        cx.notify();
+                    });
+                    window.click(("versions", 2usize), cx);
                 }
             })
             .unwrap();

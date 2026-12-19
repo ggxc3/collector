@@ -21,9 +21,22 @@ pub struct Store {
 pub struct Installed {
     pub version: Version,
     pub exe: PathBuf,
-    pub previous: Option<Version>,
+    /// The other local choice can be newer while comparing a previous version.
+    pub other: Option<Version>,
     pub updated_at: Option<i64>,
     pub bundled: bool,
+}
+
+impl Installed {
+    pub fn latest(&self) -> &Version {
+        self.other
+            .as_ref()
+            .map_or(&self.version, |v| v.max(&self.version))
+    }
+
+    pub fn using_previous(&self) -> bool {
+        self.latest() > &self.version
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,8 +50,74 @@ struct Build {
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    // Keep current compatible with the original launcher. A missing record
+    // denotes the bundled copy, whose absolute path may change between starts.
     current: Option<Build>,
     previous: Option<Build>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_older: Option<Version>,
+}
+
+struct Local {
+    app: Installed,
+    record: Option<Build>,
+}
+
+impl Local {
+    fn downloaded(build: Build, exe: PathBuf) -> Self {
+        Self {
+            app: Installed {
+                version: build.version.clone(),
+                exe,
+                other: None,
+                updated_at: build.updated_at,
+                bundled: false,
+            },
+            record: Some(build),
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        ensure!(self.app.exe.is_file(), "Súbor vybranej verzie chýba.");
+        if let Some(record) = &self.record {
+            ensure!(
+                executable_hash(&self.app.exe)? == record.hash,
+                "Verzia {} je poškodená. Výber zostal nezmenený.",
+                self.app.version
+            );
+        }
+        Ok(())
+    }
+}
+
+struct Versions {
+    active: Local,
+    other: Option<Local>,
+}
+
+impl Versions {
+    fn installed(&self) -> Installed {
+        let mut app = self.active.app.clone();
+        app.other = self.other.as_ref().map(|o| o.app.version.clone());
+        app
+    }
+
+    fn into_latest(self) -> Local {
+        self.other
+            .filter(|o| o.app.version > self.active.app.version)
+            .unwrap_or(self.active)
+    }
+
+    fn save(self, dir: &Path) -> Result<Installed> {
+        let app = self.installed();
+        let state = State {
+            current: self.active.record,
+            previous: self.other.and_then(|o| o.record),
+            selected_older: app.using_previous().then(|| app.version.clone()),
+        };
+        atomic_write(&dir.join("active.json"), &serde_json::to_vec(&state)?)?;
+        Ok(app)
+    }
 }
 
 pub fn current_version() -> Version {
@@ -63,7 +142,17 @@ fn read_state(dir: &Path) -> Result<State> {
     }
 }
 
-fn lock(dir: &Path) -> Result<File> {
+struct InstallLock(File);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // Another thread may be spawning a process. Do not rely on the last
+        // inherited file descriptor closing before our next version switch.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(dir: &Path) -> Result<InstallLock> {
     fs::create_dir_all(dir)?;
     let file = File::options()
         .read(true)
@@ -72,7 +161,7 @@ fn lock(dir: &Path) -> Result<File> {
         .truncate(false)
         .open(dir.join("install.lock"))?;
     file.try_lock().context("Iná inštalácia ešte prebieha.")?;
-    Ok(file)
+    Ok(InstallLock(file))
 }
 
 fn executable_hash(exe: &Path) -> Result<String> {
@@ -133,8 +222,10 @@ impl Store {
                     .ok()
                     .and_then(|v| Version::parse(&v).ok())
                     .unwrap_or_else(current_version),
-                exe: std::env::current_exe().ok()?,
-                previous: None,
+                exe: std::env::var_os("COLLECTOR_BASE_EXE")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::current_exe().ok())?,
+                other: None,
                 updated_at: None,
             });
         }
@@ -153,42 +244,52 @@ impl Store {
             updated_at,
             version,
             exe,
-            previous: None,
+            other: None,
         })
     }
 
-    // A newer portable bundle may be opened with an existing user profile.
-    // Never let an older pointer shadow that bundle or advertise a bogus restart.
-    fn versions(&self, spec: &AppSpec) -> Result<(State, Option<Installed>)> {
+    // The highest two distinct local versions form a stable pair. Prefer a
+    // bundled copy on a tie. An older version only wins by explicit selection.
+    fn versions(&self, spec: &AppSpec) -> Result<Option<Versions>> {
+        let dir = self.dir(spec);
+        let state = read_state(&dir)?;
         let bundled = self.bundled(spec);
-        let mut state = read_state(&self.dir(spec))?;
-        if let Some(base) = &bundled {
-            state.current = state.current.filter(|v| v.version > base.version);
-            state.previous = state.previous.filter(|v| v.version > base.version);
+        let base_version = bundled.as_ref().map(|app| app.version.clone());
+        let mut choices = Vec::with_capacity(3);
+        if let Some(app) = bundled {
+            choices.push(Local { app, record: None });
         }
-        Ok((state, bundled))
+        for build in [state.current, state.previous].into_iter().flatten() {
+            // The original launcher can only hand off to a newer Collector.
+            if spec.id == SELF_ID
+                && base_version
+                    .as_ref()
+                    .is_some_and(|base| build.version <= *base)
+            {
+                continue;
+            }
+            let exe = build.executable(&dir, &spec.package()?)?;
+            if exe.is_file() {
+                choices.push(Local::downloaded(build, exe));
+            }
+        }
+        choices.sort_by(|a, b| b.app.version.cmp(&a.app.version));
+        choices.dedup_by(|a, b| a.app.version == b.app.version);
+        let mut choices = choices.into_iter();
+        let Some(mut active) = choices.next() else {
+            return Ok(None);
+        };
+        let mut other = choices.next();
+        if let Some(older) = &mut other
+            && state.selected_older.as_ref() == Some(&older.app.version)
+        {
+            std::mem::swap(&mut active, older);
+        }
+        Ok(Some(Versions { active, other }))
     }
 
     pub fn installed(&self, spec: &AppSpec) -> Result<Option<Installed>> {
-        let (state, bundled) = self.versions(spec)?;
-        let Some(build) = state.current else {
-            return Ok(bundled);
-        };
-        let exe = build.executable(&self.dir(spec), &spec.package()?)?;
-        if !exe.is_file() {
-            return Ok(bundled);
-        }
-        let previous = state
-            .previous
-            .map(|b| b.version)
-            .or_else(|| bundled.map(|a| a.version));
-        Ok(Some(Installed {
-            bundled: false,
-            version: build.version,
-            updated_at: build.updated_at,
-            exe,
-            previous,
-        }))
+        Ok(self.versions(spec)?.map(|v| v.installed()))
     }
 
     pub fn install(&self, spec: &AppSpec, offer: &Offer) -> Result<Installed> {
@@ -196,24 +297,75 @@ impl Store {
         self.activate(spec, &offer.version, &bytes)
     }
 
+    pub fn fetch_previous(
+        &self,
+        spec: &AppSpec,
+        offer: &Offer,
+        expected: &Version,
+    ) -> Result<Installed> {
+        ensure!(
+            spec.id != SELF_ID && offer.version < *expected,
+            "Neplatná staršia verzia."
+        );
+        let bytes = Github::new()?.download(spec, offer)?;
+        self.cache_previous(spec, &offer.version, &bytes, expected)
+    }
+
     /// The pointer changes last. A running application keeps its own files.
     fn activate(&self, spec: &AppSpec, version: &Version, bytes: &[u8]) -> Result<Installed> {
         let dir = self.dir(spec);
         let _lock = lock(&dir)?;
-        let state = read_state(&dir)?;
-        let previous = self.installed(spec)?;
+        let previous = self.versions(spec)?.map(Versions::into_latest);
         ensure!(
-            previous.as_ref().is_none_or(|i| i.version < *version),
+            previous.as_ref().is_none_or(|i| i.app.version < *version),
             "Táto alebo novšia verzia je už nainštalovaná."
         );
+        let (active, stage) = self.stage(spec, version, bytes)?;
+        let app = Versions {
+            active,
+            other: previous,
+        }
+        .save(&dir)?;
+        let _ = stage.keep();
+        Ok(app)
+    }
+
+    /// Fetching a historical release must never change the normal launch target.
+    fn cache_previous(
+        &self,
+        spec: &AppSpec,
+        version: &Version,
+        bytes: &[u8],
+        expected: &Version,
+    ) -> Result<Installed> {
+        let dir = self.dir(spec);
+        let _lock = lock(&dir)?;
+        let mut pair = self
+            .versions(spec)?
+            .context("Chýba nainštalovaná aplikácia.")?;
+        ensure!(
+            spec.id != SELF_ID
+                && version < expected
+                && pair.active.app.version == *expected
+                && pair.other.is_none(),
+            "Verzie sa medzitým zmenili. Otvor ich znova."
+        );
+        let (older, stage) = self.stage(spec, version, bytes)?;
+        pair.other = Some(older);
+        let app = pair.save(&dir)?;
+        let _ = stage.keep();
+        Ok(app)
+    }
+
+    fn stage(&self, spec: &AppSpec, version: &Version, bytes: &[u8]) -> Result<(Local, TempDir)> {
         let package = spec.package()?;
-        let stage = tempfile::Builder::new().prefix("build-").tempdir_in(&dir)?;
+        let stage = tempfile::Builder::new()
+            .prefix("build-")
+            .tempdir_in(self.dir(spec))?;
         unpack(bytes, &stage, &package)?;
         let exe = stage.path().join(&package.bin);
-        let hash = executable_hash(&exe)?;
-        let updated_at = Some(jiff::Timestamp::now().as_second());
         let build = Build {
-            updated_at,
+            updated_at: Some(jiff::Timestamp::now().as_second()),
             version: version.clone(),
             folder: stage
                 .path()
@@ -221,44 +373,41 @@ impl Store {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
-            hash,
+            hash: executable_hash(&exe)?,
         };
-        let updated = State {
-            current: Some(build),
-            previous: state
-                .current
-                .filter(|_| previous.as_ref().is_some_and(|p| !p.bundled)),
-        };
-        atomic_write(&dir.join("active.json"), &serde_json::to_vec(&updated)?)?;
-        let _ = stage.keep();
-        Ok(Installed {
-            bundled: false,
-            version: version.clone(),
-            exe,
-            previous: previous.map(|p| p.version),
-            updated_at,
-        })
+        Ok((Local::downloaded(build, exe), stage))
     }
 
-    pub fn rollback(&self, spec: &AppSpec) -> Result<Option<Installed>> {
+    fn checked_pair(&self, spec: &AppSpec, expected: &Installed) -> Result<(Local, Local)> {
+        let pair = self
+            .versions(spec)?
+            .context("Aplikácia už nie je nainštalovaná.")?;
+        let other = pair.other.context("Druhá verzia už nie je v počítači.")?;
+        ensure!(
+            pair.active.app.version == expected.version
+                && expected.other.as_ref() == Some(&other.app.version),
+            "Verzie sa medzitým zmenili. Otvor ich znova."
+        );
+        other.verify()?;
+        Ok((pair.active, other))
+    }
+
+    pub fn switch(&self, spec: &AppSpec, expected: &Installed) -> Result<Installed> {
         let dir = self.dir(spec);
         let _lock = lock(&dir)?;
-        let (state, bundled) = self.versions(spec)?;
-        if let Some(old) = &state.previous {
-            let exe = old.executable(&dir, &spec.package()?)?;
-            ensure!(
-                executable_hash(&exe)? == old.hash,
-                "Predchádzajúca verzia je poškodená."
-            );
-        } else {
-            ensure!(bundled.is_some(), "Chýba predchádzajúca verzia.");
+        let (old, active) = self.checked_pair(spec, expected)?;
+        Versions {
+            active,
+            other: Some(old),
         }
-        let updated = State {
-            current: state.previous,
-            previous: None,
-        };
-        atomic_write(&dir.join("active.json"), &serde_json::to_vec(&updated)?)?;
-        self.installed(spec)
+        .save(&dir)
+    }
+
+    pub fn open_once(&self, spec: &AppSpec, expected: &Installed) -> Result<Child> {
+        ensure!(spec.id != SELF_ID, "Collector sa prepína reštartom.");
+        let _lock = lock(&self.dir(spec))?;
+        let (_, other) = self.checked_pair(spec, expected)?;
+        launch(&other.app.exe)
     }
 
     /// Keep the portable launcher usable even if an updated executable fails at startup.
@@ -282,7 +431,7 @@ impl Store {
         if let Err(e) = self.start_build(&dir, &spec, &build) {
             let fallback = State {
                 current: state.previous,
-                previous: None,
+                ..State::default()
             };
             atomic_write(&dir.join("active.json"), &serde_json::to_vec(&fallback)?)?;
             return Err(e);
@@ -482,9 +631,192 @@ mod tests {
         let latest = store
             .activate(&spec, &Version::new(3, 0, 0), &file(3))
             .unwrap();
-        assert_eq!(latest.previous, Some(Version::new(2, 0, 0)));
-        assert_eq!(store.rollback(&spec).unwrap().unwrap().exe, path);
+        assert_eq!(latest.other, Some(Version::new(2, 0, 0)));
+        assert_eq!(store.switch(&spec, &latest).unwrap().exe, path);
         assert!(first.exe.exists());
+    }
+
+    fn example() -> AppSpec {
+        catalog::parse(BUILTINS).unwrap().remove(0)
+    }
+
+    fn bundle(store: &Store, spec: &AppSpec, version: &Version) -> PathBuf {
+        let dir = store.tools.join(&spec.id);
+        let path = dir.join(spec.package().unwrap().bin);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"bundled").unwrap();
+        fs::write(dir.join("version.txt"), version.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn old_profiles_support_repeated_switches_and_upgrading_while_rolled_back() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let app = example();
+        let Ok(package) = app.package() else { return };
+        let v4 = Version::new(0, 4, 0);
+        let v5 = Version::new(0, 5, 0);
+        let v6 = Version::new(0, 6, 0);
+        let zip_for = |n| zip(&package.bin, &[n]);
+        let old = db.activate(&app, &v4, &zip_for(4)).unwrap();
+        let new = db.activate(&app, &v5, &zip_for(5)).unwrap();
+        let dir = db.dir(&app);
+        let path = dir.join("active.json");
+        // A pre-rollback profile has just current and previous, no selection flag.
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state.as_object().unwrap().len(), 2);
+        state["previous"]["updated_at"] = 1_700_000_000.into();
+        state["current"]["updated_at"] = 1_710_000_000.into();
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        for _ in 0..3 {
+            let selected = store(&tmp).installed(&app).unwrap().unwrap();
+            assert_eq!(selected.exe, new.exe);
+            assert_eq!(selected.updated_at, Some(1_710_000_000));
+            assert!(!selected.using_previous());
+            let prior = db.switch(&app, &selected).unwrap();
+            assert_eq!(prior.exe, old.exe);
+            assert_eq!(prior.updated_at, Some(1_700_000_000));
+            assert!(prior.using_previous());
+            assert_eq!(prior.latest(), &v5);
+            let reloaded = store(&tmp).installed(&app).unwrap().unwrap();
+            assert_eq!(reloaded.version, v4);
+            assert_eq!(reloaded.other, Some(v5.clone()));
+            assert!(db.switch(&app, &selected).is_err(), "stale switch");
+            assert!(db.activate(&app, &v5, &zip_for(5)).is_err());
+            assert_eq!(db.switch(&app, &reloaded).unwrap().exe, new.exe);
+        }
+        let folders = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count();
+        assert_eq!(folders, 2);
+        db.switch(&app, &new).unwrap();
+        let updated = db.activate(&app, &v6, &zip_for(6)).unwrap();
+        assert_eq!(updated.version, v6);
+        assert_eq!(updated.other, Some(v5));
+        assert_eq!(db.switch(&app, &updated).unwrap().exe, new.exe);
+        assert!(old.exe.is_file());
+    }
+
+    #[test]
+    fn fetching_previous_for_a_fresh_bundle_keeps_the_original_default() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let app = example();
+        let Ok(package) = app.package() else { return };
+        let v4 = Version::new(0, 4, 0);
+        let v5 = Version::new(0, 5, 0);
+        let bundled = bundle(&db, &app, &v5);
+        let older = zip(&package.bin, b"older");
+        assert!(db.installed(&app).unwrap().unwrap().other.is_none());
+        assert!(db.cache_previous(&app, &v5, &older, &v5).is_err());
+        assert!(db.cache_previous(&app, &v4, b"invalid", &v5).is_err());
+        assert!(
+            db.cache_previous(&app, &v4, &older, &Version::new(0, 6, 0))
+                .is_err()
+        );
+        assert!(!db.dir(&app).join("active.json").exists());
+        let installed = db.cache_previous(&app, &v4, &older, &v5).unwrap();
+        assert_eq!(installed.exe, bundled);
+        assert_eq!(installed.other, Some(v4.clone()));
+        assert!(db.cache_previous(&app, &v4, &older, &v5).is_err());
+        assert_eq!(store(&tmp).installed(&app).unwrap().unwrap().exe, bundled);
+        let prior = db.switch(&app, &installed).unwrap();
+        assert_eq!(fs::read(&prior.exe).unwrap(), b"older");
+        assert_eq!(store(&tmp).installed(&app).unwrap().unwrap().version, v4);
+        let restored = db.switch(&app, &prior).unwrap();
+        assert_eq!(restored.exe, bundled);
+        assert!(restored.bundled);
+        assert_eq!(
+            store(&tmp).installed(&app).unwrap().unwrap().other,
+            Some(v4)
+        );
+    }
+
+    #[test]
+    fn corrupted_missing_and_busy_targets_never_commit_a_switch() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let app = example();
+        let Ok(package) = app.package() else { return };
+        let old = db
+            .activate(&app, &Version::new(1, 0, 0), &zip(&package.bin, b"old"))
+            .unwrap();
+        let current = db
+            .activate(&app, &Version::new(2, 0, 0), &zip(&package.bin, b"new"))
+            .unwrap();
+        let dir = db.dir(&app);
+        let read_selection = || fs::read(dir.join("active.json")).unwrap();
+        let before = read_selection();
+        let guard = lock(&dir).unwrap();
+        assert!(db.switch(&app, &current).is_err());
+        drop(guard);
+        fs::write(&old.exe, b"corrupted").unwrap();
+        assert!(db.switch(&app, &current).is_err());
+        assert!(db.open_once(&app, &current).is_err());
+        fs::remove_file(&old.exe).unwrap();
+        assert!(db.switch(&app, &current).is_err());
+        assert_eq!(read_selection(), before);
+        assert_eq!(db.installed(&app).unwrap().unwrap().exe, current.exe);
+        fs::write(&old.exe, b"old").unwrap();
+        let switched = db.switch(&app, &current).unwrap();
+        let before = read_selection();
+        fs::write(&current.exe, b"corrupted").unwrap();
+        assert!(db.switch(&app, &switched).is_err());
+        assert_eq!(read_selection(), before);
+        assert_eq!(db.installed(&app).unwrap().unwrap().exe, old.exe);
+    }
+
+    #[test]
+    fn opening_the_other_build_once_runs_it_without_changing_the_selection() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let app = example();
+        let Ok(package) = app.package() else { return };
+        let helper = tmp.path().join("record.rs");
+        let binary = tmp.path().join("record.exe");
+        fs::write(
+            &helper,
+            r#"fn main() { std::fs::write("opened-once", b"ok").unwrap(); }"#,
+        )
+        .unwrap();
+        assert!(
+            Command::new("rustc")
+                .arg(&helper)
+                .arg("-o")
+                .arg(&binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let payload = zip(&package.bin, &fs::read(&binary).unwrap());
+        let prior = db.activate(&app, &Version::new(1, 0, 0), &payload).unwrap();
+        let current = db.activate(&app, &Version::new(2, 0, 0), &payload).unwrap();
+        let state = db.dir(&app).join("active.json");
+        let before = fs::read(&state).unwrap();
+        assert!(
+            db.open_once(&app, &current)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .success()
+        );
+        assert!(prior.exe.with_file_name("opened-once").exists());
+        assert!(!current.exe.with_file_name("opened-once").exists());
+        assert_eq!(fs::read(&state).unwrap(), before);
+        let switched = db.switch(&app, &current).unwrap();
+        let before = fs::read(&state).unwrap();
+        assert!(
+            db.open_once(&app, &switched)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .success()
+        );
+        assert!(current.exe.with_file_name("opened-once").exists());
+        assert_eq!(fs::read(&state).unwrap(), before);
     }
 
     #[test]
@@ -501,6 +833,31 @@ mod tests {
             .unwrap();
         assert!(extract_zip(&symlink.finish().unwrap().into_inner(), &stage).is_err());
         assert!(!dir.path().join("bad").exists());
+    }
+
+    #[test]
+    fn collector_switches_locally_without_overwriting_the_base_launcher() {
+        let tmp = TempDir::new().unwrap();
+        let db = store(&tmp);
+        let spec = AppSpec::collector();
+        let Ok(package) = spec.package() else { return };
+        let version = Version::new(current_version().major + 1, 0, 0);
+        let data = if package.asset.ends_with(".zip") {
+            zip(&package.bin, b"updated")
+        } else {
+            b"MZupdated".to_vec()
+        };
+        let new = db.activate(&spec, &version, &data).unwrap();
+        assert_eq!(new.other, Some(current_version()));
+        assert!(db.open_once(&spec, &new).is_err());
+        let original = db.switch(&spec, &new).unwrap();
+        assert!(original.bundled);
+        assert_eq!(original.version, current_version());
+        assert!(!db.start_update().unwrap());
+        let reloaded = db.installed(&spec).unwrap().unwrap();
+        assert_eq!(reloaded.other, Some(version));
+        assert_eq!(db.switch(&spec, &reloaded).unwrap().exe, new.exe);
+        assert!(read_state(&db.dir(&spec)).unwrap().current.is_some());
     }
 
     #[test]
@@ -548,10 +905,10 @@ mod tests {
         let second = store
             .activate(&app, &b, &zip(&package.bin, b"second"))
             .unwrap();
-        assert_eq!(second.previous, Some(a.clone()));
+        assert_eq!(second.other, Some(a.clone()));
         assert!(store.activate(&app, &a, &data).is_err());
         assert_eq!(fs::read(first.exe).unwrap(), b"first");
-        assert_eq!(store.rollback(&app).unwrap().unwrap().version, a);
+        assert_eq!(store.switch(&app, &second).unwrap().version, a);
         assert_eq!(fs::read(second.exe).unwrap(), b"second");
     }
 
@@ -571,7 +928,25 @@ mod tests {
                 assert!(resources.join("filters").is_dir());
                 assert!(resources.join("filtre_5G").is_dir());
             }
-            println!("{} {}", spec.name, installed.version);
+            let previous = github
+                .previous(&spec, &installed.version)
+                .unwrap()
+                .expect("previous Windows release");
+            let pair = store
+                .fetch_previous(&spec, &previous, &installed.version)
+                .unwrap();
+            assert_eq!(pair.exe, installed.exe);
+            assert_eq!(pair.other.as_ref(), Some(&previous.version));
+            let older = store.switch(&spec, &pair).unwrap();
+            assert_eq!(older.version, previous.version);
+            assert_ne!(older.exe, installed.exe);
+            assert_eq!(store.installed(&spec).unwrap().unwrap().exe, older.exe);
+            let latest = store.switch(&spec, &older).unwrap();
+            assert_eq!(latest.exe, installed.exe);
+            println!(
+                "{} {} -> {} -> {}",
+                spec.name, installed.version, older.version, latest.version
+            );
         }
     }
 }

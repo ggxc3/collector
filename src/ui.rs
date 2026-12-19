@@ -1,4 +1,6 @@
-use crate::dashboard::{Dashboard, Item, Op, Page};
+mod versions;
+
+use crate::dashboard::{Dashboard, History, Item, Op, Page, Work};
 use crate::store::current_version;
 use gpui_kit::{
     component::{Sizable, StyledExt, h_flex, spinner::Spinner, tooltip::Tooltip, v_flex},
@@ -7,6 +9,7 @@ use gpui_kit::{
 };
 
 const MINT: u32 = 0x94f8dc;
+const AMBER: u32 = 0xffce97;
 const MUTED: u32 = 0xb9cddd;
 const TILE_WIDTH: f32 = 144.;
 const TILE_HEIGHT: f32 = 132.;
@@ -35,6 +38,10 @@ fn button(
     cx: &Context<Dashboard>,
 ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
     let name = name.into();
+    let primary = matches!(
+        op,
+        Op::Run(_, Work::Update | Work::FetchPrevious) | Op::Run(1.., Work::Switch) | Op::Restart
+    );
     h_flex()
         .id(id)
         .test_support()
@@ -50,12 +57,12 @@ fn button(
         .border_1()
         .border_color(transparent_black())
         .hover(|d| match op {
-            Op::Download(_) | Op::Restart => d.bg(white()),
+            _ if primary => d.bg(white()),
             Op::Open(_) => d.bg(rgba(0xa6e2ff1e)).border_color(rgba(0xddf5ff42)),
             _ => d.bg(rgba(0xffffff1c)),
         })
         .active(|d| {
-            if matches!(op, Op::Download(_)) {
+            if primary {
                 d.bg(rgb(0x64dbc9))
             } else {
                 d.bg(rgba(0xffffff33))
@@ -132,9 +139,35 @@ fn download_label(item: &Item) -> String {
 }
 
 fn notification(n: usize, item: &Item, cx: &Context<Dashboard>) -> AnyElement {
-    let update = item.installed.is_some();
-    let fill = if update { MINT } else { 0xe0f3ff };
-    let mut badge = button(("badge", n), download_label(item), Op::Download(n), cx)
+    let (id, name, work, symbol, fill) = if let Some(app) = &item.installed
+        && app.using_previous()
+        && item.available().is_none()
+    {
+        (
+            "restore",
+            format!("Späť na v{}", app.latest()),
+            Work::Switch,
+            "clock-arrow-up",
+            AMBER,
+        )
+    } else if item.installed.is_some() {
+        (
+            "badge",
+            download_label(item),
+            Work::Update,
+            "arrow-down-to-line",
+            MINT,
+        )
+    } else {
+        (
+            "badge",
+            download_label(item),
+            Work::Update,
+            "cloud-download",
+            0xe0f3ff,
+        )
+    };
+    let mut badge = button((id, n), name, Op::Run(n, work), cx)
         .size(px(BADGE))
         .rounded_full()
         .bg(rgb(fill))
@@ -142,17 +175,10 @@ fn notification(n: usize, item: &Item, cx: &Context<Dashboard>) -> AnyElement {
         .border_2()
         .border_color(rgb(0x15344a))
         .shadow_sm();
-    badge = if item.busy {
+    badge = if item.busy.is_some() {
         badge.child(Spinner::new().small())
     } else {
-        badge.child(icon(
-            if update {
-                "arrow-down-to-line"
-            } else {
-                "cloud-download"
-            },
-            15.,
-        ))
+        badge.child(icon(symbol, 15.))
     };
     div()
         .absolute()
@@ -220,9 +246,9 @@ fn tile(index: usize, item: &Item, now: i64, cx: &Context<Dashboard>) -> Div {
     if let Some(time) = &time {
         tip.push_str(&format!(" • {}", time.detail));
     }
-    let show_clock = time.is_some() && !item.busy;
-    let caption = if item.busy {
-        "Sťahujem…".into()
+    let show_clock = time.is_some() && item.busy.is_none();
+    let caption = if let Some(work) = item.busy {
+        work.progress().into()
     } else if let Some(time) = time {
         time.relative
     } else if item.installed.is_some() {
@@ -257,14 +283,30 @@ fn tile(index: usize, item: &Item, now: i64, cx: &Context<Dashboard>) -> Div {
                 )
                 .when_some(item.installed.as_ref(), |d, app| {
                     d.child(
-                        label(format!("v{}", app.version), 10.5)
-                            .text_color(rgb(0xc8ddea))
-                            .px_1()
-                            .rounded(px(4.))
-                            .bg(rgba(0xccecff16))
-                            .max_w(px(53.))
-                            .truncate()
-                            .flex_none(),
+                        button(
+                            ("tile-versions", index),
+                            format!("Verzie aplikácie {name}"),
+                            Op::Page(Page::Versions(index)),
+                            cx,
+                        )
+                        .text_color(rgb(if item.using_previous() {
+                            AMBER
+                        } else {
+                            0xc8ddea
+                        }))
+                        .px_1()
+                        .h(px(18.))
+                        .rounded(px(5.))
+                        .bg(rgba(if item.using_previous() {
+                            0xffb96523
+                        } else {
+                            0xccecff16
+                        }))
+                        .child(
+                            label(format!("v{}", app.version), 10.5)
+                                .max_w(px(45.))
+                                .truncate(),
+                        ),
                     )
                 }),
         )
@@ -282,9 +324,10 @@ fn tile(index: usize, item: &Item, now: i64, cx: &Context<Dashboard>) -> Div {
         .w(px(TILE_WIDTH))
         .h(px(TILE_HEIGHT))
         .child(action)
-        .when(item.available().is_some() || item.busy, |d| {
-            d.child(notification(index, item, cx))
-        })
+        .when(
+            item.available().is_some() || item.busy.is_some() || item.using_previous(),
+            |d| d.child(notification(index, item, cx)),
+        )
 }
 
 fn update_row(n: usize, item: &Item, now: i64, compact: bool, cx: &Context<Dashboard>) -> Div {
@@ -302,7 +345,7 @@ fn update_row(n: usize, item: &Item, now: i64, compact: bool, cx: &Context<Dashb
         .when_some(item.installed.as_ref(), |d, app| {
             d.child(
                 label(format!("v{}", app.version), 12.)
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(if item.using_previous() { AMBER } else { MUTED }))
                     .flex_none(),
             )
         })
@@ -317,8 +360,8 @@ fn update_row(n: usize, item: &Item, now: i64, compact: bool, cx: &Context<Dashb
                     .flex_none(),
             )
         });
-    let note = if item.busy {
-        Some("Sťahujem a overujem balík…".to_string())
+    let note = if let Some(work) = item.busy {
+        Some(work.progress().to_string())
     } else if item.checking {
         Some("Kontrolujem verziu…".to_string())
     } else if let Some(error) = &item.error {
@@ -339,6 +382,9 @@ fn update_row(n: usize, item: &Item, now: i64, compact: bool, cx: &Context<Dashb
         description.push_str(&format!("  ·  {}", package_size(offer)));
     } else if description.is_empty() && item.installed.is_some() {
         description.push_str("Nainštalované");
+    }
+    if item.using_previous() {
+        description.insert_str(0, "Staršia verzia  ·  ");
     }
     let mut row = h_flex()
         .w_full()
@@ -380,40 +426,53 @@ fn update_row(n: usize, item: &Item, now: i64, compact: bool, cx: &Context<Dashb
                     })))
                 }),
         );
-    if item.busy {
+    if item.busy.is_some() {
         row = row.child(Spinner::new().color(rgb(MINT).into()));
     } else {
-        if let Some(prior) = item.installed.as_ref().and_then(|i| i.previous.as_ref()) {
+        if item.installed.is_some() {
             row = row.child(
                 button(
-                    ("rollback", n),
-                    format!("Vrátiť verziu {prior}"),
-                    Op::Rollback(n),
+                    ("versions", n),
+                    format!("Verzie aplikácie {}", item.spec.name),
+                    Op::Page(Page::Versions(n)),
                     cx,
                 )
-                .size(px(36.))
-                .child(icon("rotate-ccw", 17.)),
+                .h(px(32.))
+                .px_2()
+                .gap_1p5()
+                .text_color(rgb(if item.using_previous() {
+                    AMBER
+                } else {
+                    0xd8e9f4
+                }))
+                .child(icon("clock-arrow-down", 16.))
+                .child(label("Verzie", 13.).font_medium()),
             );
         }
         if item.available().is_some() {
             row = row.child(
-                button(("download", n), download_label(item), Op::Download(n), cx)
-                    .h(px(32.))
-                    .px_3()
-                    .bg(rgb(MINT))
-                    .text_color(rgb(0x0c2b36))
-                    .child(icon("arrow-down-to-line", 16.))
-                    .child(
-                        label(
-                            if item.installed.is_some() {
-                                "Aktualizovať"
-                            } else {
-                                "Nainštalovať"
-                            },
-                            13.,
-                        )
-                        .font_semibold(),
-                    ),
+                button(
+                    ("download", n),
+                    download_label(item),
+                    Op::Run(n, Work::Update),
+                    cx,
+                )
+                .h(px(32.))
+                .px_3()
+                .bg(rgb(MINT))
+                .text_color(rgb(0x0c2b36))
+                .child(icon("arrow-down-to-line", 16.))
+                .child(
+                    label(
+                        if item.installed.is_some() {
+                            "Aktualizovať"
+                        } else {
+                            "Nainštalovať"
+                        },
+                        13.,
+                    )
+                    .font_semibold(),
+                ),
             );
         } else if item.installed.is_some() {
             row = row.child(
@@ -448,7 +507,8 @@ impl Dashboard {
                 "circle-arrow-down",
             ),
         ] {
-            let active = self.page == page;
+            let active = self.page == page
+                || (page == Page::Updates && matches!(self.page, Page::Versions(_)));
             tabs = tabs.child(
                 button(id, title, Op::Page(page), cx)
                     .px_3()
@@ -544,11 +604,11 @@ impl Dashboard {
             ("check", "Plocha je pripravená".into(), MUTED)
         };
         let me = &self.items[0];
-        let (op, action, title, symbol_self) = if me.busy {
+        let (op, action, title, symbol_self) = if let Some(work) = me.busy {
             (
                 Op::Dismiss,
-                "Sťahujem…",
-                "Overujem novú verziu Collectora.".into(),
+                work.progress(),
+                "Overujem verziu Collectora.".into(),
                 "download",
             )
         } else if me.pending() {
@@ -560,7 +620,7 @@ impl Dashboard {
             )
         } else if me.available().is_some() {
             (
-                Op::Download(0),
+                Op::Run(0, Work::Update),
                 "Aktualizovať Collector",
                 download_label(me),
                 "arrow-down-to-line",
@@ -591,8 +651,10 @@ impl Dashboard {
                     .border_color(rgba(0xffffff2b))
                     .bg(rgba(0xffffff0d))
                     .when(highlight, |d| d.bg(rgb(MINT)).text_color(rgb(0x062335)))
-                    .when(me.checking || me.busy, |d| d.child(Spinner::new().small()))
-                    .when(!me.checking && !me.busy, |d| {
+                    .when(me.checking || me.busy.is_some(), |d| {
+                        d.child(Spinner::new().small())
+                    })
+                    .when(!me.checking && me.busy.is_none(), |d| {
                         d.child(icon(symbol_self, 16.))
                     })
                     .child(label(action, 13.).font_semibold()),
@@ -601,18 +663,25 @@ impl Dashboard {
         if let Some(prior) = me
             .installed
             .as_ref()
-            .and_then(|i| i.previous.as_ref())
-            .filter(|_| !me.busy)
+            .and_then(|i| i.other.as_ref())
+            .filter(|_| me.busy.is_none())
         {
             footer = footer.child(
                 button(
                     "self-rollback",
-                    format!("Vrátiť Collector {prior}"),
-                    Op::Rollback(0),
+                    format!("Prepnúť na Collector v{prior}"),
+                    Op::Run(0, Work::Switch),
                     cx,
                 )
                 .size(px(32.))
-                .child(icon("rotate-ccw", 16.)),
+                .child(icon(
+                    if me.using_previous() {
+                        "rotate-cw"
+                    } else {
+                        "rotate-ccw"
+                    },
+                    16.,
+                )),
             );
         }
         footer.child(div().flex_1()).child(
@@ -709,7 +778,7 @@ impl Render for Dashboard {
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
-                    "escape" => this.action(Op::Page(Page::Desktop), window, cx),
+                    "escape" => this.action(Op::Back, window, cx),
                     "f5" => this.action(Op::Check, window, cx),
                     "tab" if ev.keystroke.modifiers.shift => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
@@ -726,11 +795,12 @@ impl Render for Dashboard {
                 d.child(div().absolute().size_full().bg(rgba(tint)))
             })
             .child(self.header(cx));
-        if self.page == Page::Desktop {
-            root = root.child(self.desktop(cx));
-        } else {
-            root = root.child(self.panel(viewport.height < px(560.), cx));
-        }
+        let compact = viewport.height < px(560.);
+        root = match self.page {
+            Page::Desktop => root.child(self.desktop(cx)),
+            Page::Updates => root.child(self.panel(compact, cx)),
+            Page::Versions(n) => root.child(self.version_panel(n, compact, cx)),
+        };
         if let Some((text, failed)) = &self.notice {
             root = root.child(
                 h_flex()
@@ -787,13 +857,14 @@ mod tests {
             installed: Some(crate::store::Installed {
                 version: current_version(),
                 exe: "fixture".into(),
-                previous: None,
+                other: None,
                 updated_at: Some(1_730_000_000),
                 bundled: false,
             }),
             offer: None,
             error: None,
-            busy: false,
+            busy: None,
+            history: Default::default(),
             checking: false,
         };
         let first = UpdateTime::for_item(&item, 1_729_999_900).unwrap();
